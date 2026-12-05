@@ -16,6 +16,7 @@ An unofficial LINE client library for Rust, ported from
 | [`linejs-types`](crates/linejs-types) | 2520 structs and 323 enums generated from linejs's Thrift schema |
 | [`linejs-thrift`](crates/linejs-thrift) | Dynamic Thrift values, binary and compact protocols |
 | `linejs-codegen` | Generates `linejs-types` from `schema/linejs-thrift.json` (not published) |
+| [`linejs-serve`](crates/linejs-serve) | Web client: a Rust backend for the linejs web frontend (not published) |
 
 ## Example
 
@@ -134,6 +135,33 @@ if let Some(file) = client.obs().download_media(&msg).await? {
 The file name in a downloaded message comes from the sender: strip any
 directories before using it as a path.
 
+### Web client
+
+`linejs-serve` puts the web frontend of the linejs CLI (`line serve`, from
+the WingsuitEagle fork) on a Rust backend. It answers the same API, so the
+page is used unchanged; it is built into the binary.
+
+```sh
+cargo run -p linejs --example qr_login     # once: saves storage.json
+cargo run -p linejs-serve                  # prints http://127.0.0.1:8787/#token=...
+```
+
+- Chat list, history, text and file messages (E2EE where the chat needs
+  it), replies, reactions, unsending, read receipts, stickers, and live
+  messages over Server-Sent Events.
+- The page encrypts every API call, picture and event itself (ECDH P-256
+  bound to the token, then AES-256-GCM), byte for byte as WingsuitEagle's
+  `secure-channel.ts`; the token never crosses the wire.
+- `linejs-serve encrypt` seals `storage.json` with a passphrase (scrypt,
+  AES-256-GCM, WingsuitEagle's `linejs-profile+enc` format). The server
+  then starts locked and every browser sign-in sends the passphrase
+  through the encrypted channel (`--unlock startup` asks once at start
+  instead). `linejs-serve decrypt` undoes it.
+- It listens on 127.0.0.1 and speaks plain HTTP; browsers allow the page's
+  encryption only on localhost or HTTPS.
+
+Not there yet: OpenChat (Square), the MCP endpoint, HTTPS, message edits.
+
 ### Token login
 
 `login_with_token` accepts what linejs's `authToken` option does: a bare
@@ -178,19 +206,21 @@ Ported from linejs:
   and E2EE key handover.
 - Auth token formats: JWT, primary tokens, auth keys.
 - TalkService: `get_profile`, `sync`, `send_message`, `reply_text`,
-  `unsend_message`, `send_chat_checked`, `get_contact`, `get_contacts_v2`,
-  `get_all_contact_ids`, `get_chats`, `get_all_chat_mids`.
+  `unsend_message`, `send_chat_checked`, `react`, `get_recent_messages`,
+  `get_contact`, `get_contacts_v2`, `get_all_contact_ids`, `get_chats`,
+  `get_all_chat_mids`.
 - `sync` polling (`TalkPoller`, also as a `Stream`).
 - Friend and chat lists (`fetch_friends`, `fetch_joined_chats`), with
   linejs's batching and fallbacks.
 - E2EE text and location messages, v2 (AES-256-GCM) and v1 to decrypt,
   with group key fetch, registration and rotation.
-- E2EE media upload and download (images, GIFs, videos, audio, files).
+- E2EE media upload and download (images, GIFs, videos, audio, files),
+  and plain media download (`Obs::fetch_media` handles both).
   The E2EE crypto is tested against fixtures made from linejs's formulas.
 - `MemoryStorage`, and `FileStorage` in linejs's file format.
 
-Not ported yet: plain (non-E2EE) media, stickers, email login, Square,
-LEGY push, Timeline, LIFF and calls.
+Not ported yet: plain (non-E2EE) media upload, sending stickers, email
+login, Square, LEGY push, Timeline, LIFF and calls.
 
 ## Development
 

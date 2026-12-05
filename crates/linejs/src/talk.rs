@@ -6,8 +6,9 @@ use std::time::Duration;
 use linejs_thrift::{Protocol, Struct, TType, Value};
 use linejs_types::{
 	Contact, ContentType, GetAllChatMidsRequest, GetAllChatMidsResponse, GetChatsRequest, GetChatsResponse,
-	GetContactsV2Response, Location, MIDType, Message, Pb1_E7, Pb1_EnumC13015h6, Pb1_V7, Profile,
-	SyncRequest, SyncResponse, getAllChatMids_args, getAllContactIds_args, getChats_args, getProfile_args,
+	GetContactsV2Response, Location, MIDType, Message, MessageReactionType, Pb1_E7, Pb1_EnumC13015h6, Pb1_V7,
+	Profile, ReactRequest, ReactionType, SyncRequest, SyncResponse, getAllChatMids_args,
+	getAllContactIds_args, getChats_args, getProfile_args, getRecentMessagesV2_args, react_args,
 	sendChatChecked_args, sendMessage_args, sync_args, unsendMessage_args,
 };
 
@@ -205,6 +206,36 @@ impl Talk<'_> {
 			message_id: Some(message_id.to_string()),
 		};
 		self.client.call_void(TALK_PATH, PROTOCOL, "unsendMessage", &args).await
+	}
+
+	/// Reacts to a message; [`MessageReactionType::UNDO`] takes the
+	/// reaction back.
+	pub async fn react(&self, message_id: &str, reaction: MessageReactionType) -> Result<()> {
+		let id = message_id
+			.parse()
+			.map_err(|_| Error::InvalidArgument(format!("not a message id: {message_id}")))?;
+		let args = react_args {
+			react_request: Some(ReactRequest {
+				req_seq: Some(self.client.next_reqseq("talk").await?),
+				message_id: Some(id),
+				reaction_type: Some(ReactionType { predefined_reaction_type: Some(reaction) }),
+			}),
+		};
+		self.client.call_void(TALK_PATH, PROTOCOL, "react", &args).await
+	}
+
+	/// The newest `count` messages of a chat (user, group or room), oldest
+	/// first. E2EE messages come encrypted: decrypt them with
+	/// [`E2EE::decrypt_message`](crate::E2EE::decrypt_message).
+	pub async fn get_recent_messages(&self, chat_mid: &str, count: i32) -> Result<Vec<Message>> {
+		let args = getRecentMessagesV2_args {
+			message_box_id: Some(chat_mid.to_string()),
+			messages_count: Some(count),
+		};
+		let mut messages: Vec<Message> =
+			self.client.call(TALK_PATH, PROTOCOL, "getRecentMessagesV2", &args).await?;
+		messages.sort_by_key(|m| m.created_time.unwrap_or_default());
+		Ok(messages)
 	}
 
 	/// Marks a chat as read up to `last_message_id`.

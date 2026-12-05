@@ -114,6 +114,8 @@ pub struct MediaFile {
 	/// The sender's file name; may be empty. Strip any directories before
 	/// using it as a path.
 	pub file_name: String,
+	/// The media type the server reported (plain media only).
+	pub content_type: Option<String>,
 	pub data: Vec<u8>,
 }
 
@@ -121,6 +123,7 @@ impl std::fmt::Debug for MediaFile {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("MediaFile")
 			.field("file_name", &self.file_name)
+			.field("content_type", &self.content_type)
 			.field("len", &self.data.len())
 			.finish()
 	}
@@ -251,7 +254,38 @@ impl Obs<'_> {
 		let id = message.id.as_deref().unwrap_or_default();
 		let encrypted = self.download(&format!("talk/{sid}/{oid}"), &talk_meta(id)).await?;
 		let data = decrypt_media(&encrypted, &key_material)?;
-		Ok(Some(MediaFile { file_name, data }))
+		Ok(Some(MediaFile { file_name, content_type: None, data }))
+	}
+
+	/// Downloads the media of an image, video, audio or file message:
+	/// decrypted when the message is E2EE (`downloadMediaByE2EE`), by
+	/// message id otherwise (`downloadMessageData`).
+	pub async fn fetch_media(&self, message: &Message) -> Result<MediaFile> {
+		if let Some(file) = self.download_media(message).await? {
+			return Ok(file);
+		}
+		let id =
+			message.id.as_deref().filter(|id| !id.is_empty()).ok_or_else(|| {
+				Error::InvalidArgument("the message has no id to fetch its media by".into())
+			})?;
+		let res = self.plain_get(&format!("talk/m/{id}"))?.send().await?;
+		let status = res.status();
+		if !status.is_success() {
+			return Err(Error::Obs(format!("download failed: HTTP {}", status.as_u16())));
+		}
+		let content_type = res.headers().get("content-type").and_then(|v| v.to_str().ok()).map(String::from);
+		let data = res.bytes().await?.to_vec();
+		// The name is a nicety: the content is already here.
+		let file_name = match self.plain_get(&format!("talk/m/{id}/object_info.obs"))?.send().await {
+			Ok(info) if info.status().is_success() => info
+				.bytes()
+				.await
+				.ok()
+				.and_then(|b| serde_json::from_slice::<Json>(&b).ok())
+				.and_then(|j| j["name"].as_str().map(String::from)),
+			_ => None,
+		};
+		Ok(MediaFile { file_name: file_name.unwrap_or_default(), content_type, data })
 	}
 
 	/// Uploads one object and returns its id (`x-obs-oid`).
@@ -301,6 +335,20 @@ impl Obs<'_> {
 	}
 
 	/// The headers linejs's `getHeader` gives OBS requests.
+	/// A GET with the headers linejs sends for plain message data.
+	fn plain_get(&self, path: &str) -> Result<reqwest::RequestBuilder> {
+		let inner = &self.client.inner;
+		let token = self.client.auth_token().ok_or(Error::NotLoggedIn)?;
+		Ok(inner
+			.http
+			.get(format!("{}/r/{path}", inner.obs_endpoint))
+			.timeout(inner.long_timeout)
+			.header("accept", "application/json, text/plain, */*")
+			.header("user-agent", &inner.user_agent)
+			.header("x-line-application", &inner.application)
+			.header("x-line-access", token))
+	}
+
 	fn request(&self, method: reqwest::Method, path: &str) -> Result<reqwest::RequestBuilder> {
 		let inner = &self.client.inner;
 		let token = self.client.auth_token().ok_or(Error::NotLoggedIn)?;
