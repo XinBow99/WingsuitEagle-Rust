@@ -4,7 +4,8 @@
 //! cargo run -p linejs --example send_file -- <mid> <path>
 //! ```
 //!
-//! `<mid>` is a user (`u...`) or group (`c...`). The kind of message follows the file extension. The session and
+//! `<mid>` is a user (`u...`) or group (`c...`); the `chat` example lists
+//! them. The kind of message follows the file extension. The session and
 //! E2EE keys come from `storage.json`, as `qr_login` saves them.
 
 mod shared;

@@ -33,6 +33,7 @@
 
 pub mod auth_token;
 mod client;
+mod contacts;
 mod device;
 mod e2ee;
 mod error;
@@ -48,6 +49,7 @@ mod talk;
 
 pub use auth_token::AuthTokenCredential;
 pub use client::{Client, ClientBuilder, DEFAULT_ENDPOINT, DEFAULT_OBS_ENDPOINT, LegyMode};
+pub use contacts::{Friend, RELATION_PATH};
 pub use device::{Device, DeviceDetails, UnknownDevice};
 pub use e2ee::{E2EE, GroupKey};
 pub use error::{Error, Result, ServerError, ServerException};

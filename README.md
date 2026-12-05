@@ -51,6 +51,7 @@ Runnable examples:
 ```sh
 cargo run -p linejs --example qr_login        # log in, session saved to storage.json
 cargo run -p linejs --example echo_bot        # reuses storage.json; saves media to downloads/
+cargo run -p linejs --example chat            # list friends and groups, chat with one
 cargo run -p linejs --example send_file -- <mid> <path>
 LINE_AUTH_TOKEN=... cargo run -p linejs --example profile
 ```
@@ -180,6 +181,8 @@ Ported from linejs:
   `unsend_message`, `send_chat_checked`, `get_contact`, `get_contacts_v2`,
   `get_all_contact_ids`, `get_chats`, `get_all_chat_mids`.
 - `sync` polling (`TalkPoller`, also as a `Stream`).
+- Friend and chat lists (`fetch_friends`, `fetch_joined_chats`), with
+  linejs's batching and fallbacks.
 - E2EE text and location messages, v2 (AES-256-GCM) and v1 to decrypt,
   with group key fetch, registration and rotation.
 - E2EE media upload and download (images, GIFs, videos, audio, files).
