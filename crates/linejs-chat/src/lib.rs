@@ -1,4 +1,5 @@
-//! The LINE data behind the web client, as WingsuitEagle's `ChatService`:
+//! The LINE data behind the web and desktop clients, as WingsuitEagle's
+//! `ChatService`:
 //! the chat list, display names, per-chat message logs with short `ref`
 //! numbers, sending, and the live message stream.
 
@@ -9,7 +10,10 @@ use std::time::Duration;
 use linejs::types::{ContentType, Message, MessageReactionType, OpType, Pb1_EnumC13015h6};
 use linejs::{Client, MediaKind, SendMessage, UploadMedia};
 use serde::Serialize;
+use serde_json::{Value, json};
 
+/// Characters of a replied-to message quoted in a reply.
+const QUOTE_LIMIT: usize = 140;
 /// Messages kept per chat.
 const LOG_LIMIT: usize = 500;
 /// Messages that keep a `ref`.
@@ -179,6 +183,11 @@ impl State {
 		let refs = self.logs.get(chat).map(Vec::as_slice).unwrap_or_default();
 		refs.iter().filter_map(|r| self.entries.get(r).cloned()).collect()
 	}
+}
+
+/// A chat as the frontends see it.
+pub fn conversation_dto(conversation: &Conversation) -> Value {
+	serde_json::to_value(conversation).expect("conversations serialize")
 }
 
 /// `u...` is a user (1:1 chat); `c...` and `r...` are groups and rooms.
@@ -411,6 +420,45 @@ impl ChatService {
 
 	pub fn entry(&self, reference: u64) -> Option<Entry> {
 		self.state().entries.get(&reference).cloned()
+	}
+
+	/// A message as the frontends see it: display data only, no LINE
+	/// handles. A reply carries the quoted message while it is still known.
+	pub fn message_dto(&self, entry: &Entry) -> Value {
+		let mut dto = json!({
+			"ref": entry.reference,
+			"chatMid": entry.chat_mid,
+			"at": entry.at,
+			"senderMid": entry.sender_mid,
+			"sender": entry.sender,
+			"body": entry.body,
+			"contentType": entry.content_type,
+			"mine": entry.mine,
+			"edited": entry.edited,
+			"media": entry.has_media(),
+		});
+		if let Some(id) = &entry.id {
+			dto["id"] = json!(id);
+		}
+		if let Some(sticker) = &entry.sticker {
+			dto["sticker"] = json!({ "id": sticker.id, "animated": sticker.animated });
+		}
+		if let Some(id) = &entry.reply_to_id {
+			let mut reply = json!({ "id": id });
+			if let Some(original) = self.entry_by_id(id) {
+				let body = if original.body.chars().count() > QUOTE_LIMIT {
+					format!("{}…", original.body.chars().take(QUOTE_LIMIT).collect::<String>())
+				} else {
+					original.body
+				};
+				reply["ref"] = json!(original.reference);
+				reply["senderMid"] = json!(original.sender_mid);
+				reply["sender"] = json!(original.sender);
+				reply["body"] = json!(body);
+			}
+			dto["replyTo"] = reply;
+		}
+		dto
 	}
 
 	pub fn entry_by_id(&self, id: &str) -> Option<Entry> {

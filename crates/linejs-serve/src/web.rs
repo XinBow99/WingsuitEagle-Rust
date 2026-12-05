@@ -31,11 +31,10 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::assets::{self, Asset};
 use crate::channel::{self, Key, ReplayGuard, aad};
-use crate::service::{self, ChatService, Conversation, Entry, Incoming, ServiceError};
+use linejs_chat::{ChatService, Entry, Incoming, ServiceError};
 
 const JSON_LIMIT: usize = 64 * 1024;
 const TEXT_LIMIT: usize = 10_000;
-const QUOTE_LIMIT: usize = 140;
 const MAX_SESSIONS: usize = 64;
 const MAX_PENDING_HANDSHAKES: usize = 32;
 const HANDSHAKE_TTL: Duration = Duration::from_secs(60);
@@ -280,10 +279,6 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 	headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-pub fn conversation_dto(c: &Conversation) -> Value {
-	serde_json::to_value(c).expect("conversations serialize")
-}
-
 impl WebServer {
 	pub fn new(options: Options, service: Option<Arc<ChatService>>) -> Arc<Self> {
 		assert!(
@@ -349,8 +344,8 @@ impl WebServer {
 		let server = self.clone();
 		tokio::spawn(async move {
 			let on_message = |incoming: Incoming| {
-				let message = server.message_dto(&incoming.entry, &service);
-				let conversation = conversation_dto(&incoming.conversation);
+				let message = service.message_dto(&incoming.entry);
+				let conversation = linejs_chat::conversation_dto(&incoming.conversation);
 				server.broadcast(
 					"message",
 					json!({ "message": message, "conversation": conversation, "edited": false }),
@@ -393,43 +388,6 @@ impl WebServer {
 	}
 
 	// ------------------------------------------------------------ plumbing
-
-	fn message_dto(&self, entry: &Entry, service: &ChatService) -> Value {
-		let mut dto = json!({
-			"ref": entry.reference,
-			"chatMid": entry.chat_mid,
-			"at": entry.at,
-			"senderMid": entry.sender_mid,
-			"sender": entry.sender,
-			"body": entry.body,
-			"contentType": entry.content_type,
-			"mine": entry.mine,
-			"edited": entry.edited,
-			"media": entry.has_media(),
-		});
-		if let Some(id) = &entry.id {
-			dto["id"] = json!(id);
-		}
-		if let Some(sticker) = &entry.sticker {
-			dto["sticker"] = json!({ "id": sticker.id, "animated": sticker.animated });
-		}
-		if let Some(id) = &entry.reply_to_id {
-			let mut reply = json!({ "id": id });
-			if let Some(original) = service.entry_by_id(id) {
-				let body = if original.body.chars().count() > QUOTE_LIMIT {
-					format!("{}…", original.body.chars().take(QUOTE_LIMIT).collect::<String>())
-				} else {
-					original.body
-				};
-				reply["ref"] = json!(original.reference);
-				reply["senderMid"] = json!(original.sender_mid);
-				reply["sender"] = json!(original.sender);
-				reply["body"] = json!(body);
-			}
-			dto["replyTo"] = reply;
-		}
-		dto
-	}
 
 	fn session_key(&self, headers: &HeaderMap) -> Option<(String, Option<Key>, bool)> {
 		let id = cookie(headers)?;
@@ -844,14 +802,15 @@ impl WebServer {
 			("state", None, None, Method::GET) => {
 				let svc = self.svc()?;
 				let (mid, name) = svc.me();
-				let conversations: Vec<Value> = svc.conversations().iter().map(conversation_dto).collect();
+				let conversations: Vec<Value> =
+					svc.conversations().iter().map(linejs_chat::conversation_dto).collect();
 				Ok(ApiResult::json(
 					200,
 					json!({
 						"version": self.options.version,
 						"me": { "mid": mid, "displayName": name },
 						"square": false,
-						"reactions": service::REACTIONS,
+						"reactions": linejs_chat::REACTIONS,
 						"maxUploadBytes": self.options.max_upload,
 						"conversations": conversations,
 					}),
@@ -874,7 +833,7 @@ impl WebServer {
 				let svc = self.svc()?;
 				svc.mark_read(&mid).await?;
 				if let Some(conversation) = svc.conversation(&mid) {
-					self.broadcast("conversation", conversation_dto(&conversation));
+					self.broadcast("conversation", linejs_chat::conversation_dto(&conversation));
 				}
 				Ok(ApiResult::status(204))
 			}
@@ -898,7 +857,7 @@ impl WebServer {
 			("messages", Some(id), Some("reactions"), Method::POST) => {
 				let entry = self.entry(id)?;
 				let body = request.json()?;
-				let reaction = body.get("type").and_then(Value::as_str).and_then(service::reaction);
+				let reaction = body.get("type").and_then(Value::as_str).and_then(linejs_chat::reaction);
 				let reaction = reaction.ok_or_else(|| HttpError::new(400, "Unknown reaction."))?;
 				self.svc()?.react(&entry, reaction).await?;
 				Ok(ApiResult::status(204))
@@ -925,8 +884,8 @@ impl WebServer {
 			}
 		}
 		let conversation = svc.conversation(mid).unwrap_or(conversation);
-		let messages: Vec<Value> = svc.messages(mid).iter().map(|e| self.message_dto(e, &svc)).collect();
-		Ok(json!({ "conversation": conversation_dto(&conversation), "messages": messages }))
+		let messages: Vec<Value> = svc.messages(mid).iter().map(|e| svc.message_dto(e)).collect();
+		Ok(json!({ "conversation": linejs_chat::conversation_dto(&conversation), "messages": messages }))
 	}
 
 	async fn send(&self, request: &ApiRequest, mid: &str) -> HttpResult<ApiResult> {
@@ -951,10 +910,10 @@ impl WebServer {
 		};
 		let svc = self.svc()?;
 		let entry = svc.send_text(mid, text, reply_to.as_deref()).await?;
-		let message = self.message_dto(&entry, &svc);
+		let message = svc.message_dto(&entry);
 		if let Some(conversation) = svc.conversation(mid) {
 			// Other open tabs see the message too.
-			let conversation = conversation_dto(&conversation);
+			let conversation = linejs_chat::conversation_dto(&conversation);
 			self.broadcast(
 				"message",
 				json!({ "message": message, "conversation": conversation, "edited": false }),
@@ -984,14 +943,14 @@ impl WebServer {
 		}
 		let mime = mime.to_ascii_lowercase();
 		let kind = self.svc()?.send_file(mid, request.body.to_vec(), &mime, &file_name).await?;
-		Ok(ApiResult::json(201, json!({ "type": service::media_kind_name(kind), "filename": file_name })))
+		Ok(ApiResult::json(201, json!({ "type": linejs_chat::media_kind_name(kind), "filename": file_name })))
 	}
 
 	async fn media(&self, entry: &Entry, download: bool) -> HttpResult<ApiResult> {
 		let (bytes, mime) = self.svc()?.media(entry).await?;
 		let inline = !download && INLINE_MEDIA.contains(&mime.as_str());
 		let name = entry.id.clone().unwrap_or_else(|| entry.reference.to_string());
-		let file_name = format!("line-{name}.{}", service::extension(&mime));
+		let file_name = format!("line-{name}.{}", linejs_chat::extension(&mime));
 		Ok(ApiResult { status: 200, bytes: Some(bytes), ..Default::default() }
 			.header("Content-Type", if inline { mime.as_str() } else { "application/octet-stream" })
 			.header(

@@ -5,8 +5,6 @@
 
 mod assets;
 mod channel;
-mod profile;
-mod service;
 mod web;
 
 use std::path::{Path, PathBuf};
@@ -16,13 +14,11 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{Parser, Subcommand, ValueEnum};
-use linejs::{Client, Device, FileStorage, Storage};
+use linejs::{Client, Device, EncryptedFileStorage, FileState, SecureStorageError, Storage};
 use rand::RngCore;
-use serde_json::Value;
 
-use crate::profile::{EncryptedFile, EncryptedStorage, ProfileError, ProfileKey};
-use crate::service::ChatService;
 use crate::web::{Options, UnlockError, Unlocker, WebServer};
+use linejs_chat::ChatService;
 
 const PASSPHRASE_ENV: &str = "LINEJS_PROFILE_PASSPHRASE";
 
@@ -35,7 +31,8 @@ const PASSPHRASE_ENV: &str = "LINEJS_PROFILE_PASSPHRASE";
 struct Cli {
 	#[command(subcommand)]
 	command: Option<Command>,
-	/// The session file the `qr_login` example saved (plain or encrypted).
+	/// The session file `qr_login` saved, encrypted with a passphrase. A
+	/// plain one from an older version is encrypted on first use.
 	#[arg(long, global = true, default_value = "storage.json")]
 	storage: PathBuf,
 	/// Address to listen on. Anyone who can reach it and knows the token can
@@ -55,8 +52,9 @@ struct Cli {
 	/// Send the API and events without the page's own encryption.
 	#[arg(long)]
 	no_app_encryption: bool,
-	/// How an encrypted session file is unlocked: in the browser at every
-	/// sign-in (default), or once at startup.
+	/// How the session file is unlocked: in the browser at every sign-in
+	/// (default), or once at startup (from $LINEJS_PROFILE_PASSPHRASE or a
+	/// prompt).
 	#[arg(long, value_enum)]
 	unlock: Option<UnlockMode>,
 	/// Largest accepted upload in MiB.
@@ -66,10 +64,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-	/// Encrypt the session file with a passphrase (from $LINEJS_PROFILE_PASSPHRASE or a prompt).
+	/// Encrypt a plain session file with a passphrase.
 	Encrypt,
-	/// Decrypt the session file back to plain JSON.
-	Decrypt,
+	/// Protect the session file with a new passphrase.
+	ChangePassphrase,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -84,8 +82,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 async fn main() {
 	let cli = Cli::parse();
 	let result = match cli.command {
-		Some(Command::Encrypt) => encrypt(&cli.storage),
-		Some(Command::Decrypt) => decrypt(&cli.storage),
+		Some(Command::Encrypt) => encrypt(&cli.storage).await,
+		Some(Command::ChangePassphrase) => change_passphrase(&cli.storage).await,
 		None => serve(cli).await,
 	};
 	if let Err(e) = result {
@@ -94,53 +92,68 @@ async fn main() {
 	}
 }
 
-fn read_json(path: &Path) -> Result<Value, BoxError> {
-	let text = std::fs::read_to_string(path).map_err(|e| {
-		format!(
-			"cannot read {}: {e} (log in with `cargo run -p linejs --example qr_login` first)",
-			path.display()
-		)
-	})?;
-	Ok(serde_json::from_str(&text).map_err(|e| format!("{} is not JSON: {e}", path.display()))?)
+fn passphrase(prompt: &str) -> Result<String, BoxError> {
+	if let Ok(passphrase) = std::env::var(PASSPHRASE_ENV) {
+		return Ok(passphrase);
+	}
+	Ok(rpassword::prompt_password(prompt)?)
 }
 
-fn passphrase(prompt: &str, confirm: bool) -> Result<String, BoxError> {
+/// A new passphrase, asked twice (or taken from the environment).
+fn new_passphrase(prompt: &str) -> Result<String, BoxError> {
 	if let Ok(passphrase) = std::env::var(PASSPHRASE_ENV) {
 		return Ok(passphrase);
 	}
 	let first = rpassword::prompt_password(prompt)?;
-	if confirm && rpassword::prompt_password("Repeat it: ")? != first {
+	linejs::secure_storage::check_passphrase(&first)?;
+	if rpassword::prompt_password("Repeat it: ")? != first {
 		return Err("the passphrases do not match".into());
 	}
 	Ok(first)
 }
 
-fn encrypt(path: &Path) -> Result<(), BoxError> {
-	let json = read_json(path)?;
-	if profile::is_encrypted(&json) {
-		return Err(format!("{} is encrypted already", path.display()).into());
-	}
-	if !json.is_object() {
-		return Err(format!("{} is not a session file", path.display()).into());
-	}
-	let passphrase = passphrase("New passphrase (8+ characters): ", true)?;
-	profile::check_passphrase(&passphrase)?;
-	let key = ProfileKey::create(&passphrase, profile::DEFAULT_NAME, profile::DEFAULT_SCRYPT)?;
-	let sealed = key.seal(&serde_json::to_string(&json)?);
-	profile::write_atomic(path, &serde_json::to_string_pretty(&sealed)?)?;
-	println!("Encrypted {}. Keep the passphrase: it cannot be recovered.", path.display());
-	Ok(())
+/// Opens the session file off the async threads: scrypt takes a moment.
+async fn open_storage(path: &Path, passphrase: String) -> Result<EncryptedFileStorage, SecureStorageError> {
+	let path = path.to_path_buf();
+	tokio::task::spawn_blocking(move || EncryptedFileStorage::open(&path, &passphrase))
+		.await
+		.expect("opening the session file does not panic")
+		.map(|(storage, _)| storage)
 }
 
-fn decrypt(path: &Path) -> Result<(), BoxError> {
-	let json = read_json(path)?;
-	if !profile::is_encrypted(&json) {
-		return Err(format!("{} is not encrypted", path.display()).into());
+fn missing(path: &Path) -> BoxError {
+	format!("no session in {}: log in with `cargo run -p linejs --example qr_login` first", path.display())
+		.into()
+}
+
+/// Encrypts a plain session file in place.
+async fn migrate(path: &Path) -> Result<EncryptedFileStorage, BoxError> {
+	println!("{} holds your LINE session in the clear: choose a passphrase to encrypt it.", path.display());
+	let storage = open_storage(path, new_passphrase("New passphrase (8+ characters): ")?).await?;
+	println!("Encrypted {}. Keep the passphrase: it cannot be recovered.", path.display());
+	Ok(storage)
+}
+
+async fn encrypt(path: &Path) -> Result<(), BoxError> {
+	match EncryptedFileStorage::state(path)? {
+		FileState::Missing => Err(missing(path)),
+		FileState::Encrypted => Err(format!("{} is encrypted already", path.display()).into()),
+		FileState::Plain => migrate(path).await.map(drop),
 	}
-	let file: EncryptedFile = serde_json::from_value(json)?;
-	let (_, plain) = file.unseal(&passphrase("Passphrase: ", false)?)?;
-	profile::write_atomic(path, &plain)?;
-	println!("Decrypted {}.", path.display());
+}
+
+async fn change_passphrase(path: &Path) -> Result<(), BoxError> {
+	match EncryptedFileStorage::state(path)? {
+		FileState::Missing => return Err(missing(path)),
+		FileState::Plain => {
+			return Err(format!("{} is not encrypted: run `linejs-serve encrypt`", path.display()).into());
+		}
+		FileState::Encrypted => {}
+	}
+	let storage = open_storage(path, passphrase("Current passphrase: ")?).await?;
+	let new = new_passphrase("New passphrase (8+ characters): ")?;
+	tokio::task::spawn_blocking(move || storage.change_passphrase(&new)).await??;
+	println!("Changed the passphrase of {}.", path.display());
 	Ok(())
 }
 
@@ -181,12 +194,12 @@ async fn open_service(storage: impl Storage + 'static) -> Result<Arc<ChatService
 	Ok(service)
 }
 
-/// The session once a browser unlocked it, with the key that checks later
-/// passphrases.
-type Opened = Option<(ProfileKey, Arc<ChatService>)>;
+/// The session once a browser unlocked it, with the storage that checks
+/// later passphrases.
+type Opened = Option<(Arc<EncryptedFileStorage>, Arc<ChatService>)>;
 
 /// Unlocks in the browser: the first right passphrase opens the session,
-/// later ones are checked against its key.
+/// later ones are checked against the file's key.
 fn browser_unlocker(path: PathBuf) -> Unlocker {
 	let opened: Arc<tokio::sync::Mutex<Opened>> = Arc::default();
 	Arc::new(move |passphrase: String| {
@@ -194,22 +207,21 @@ fn browser_unlocker(path: PathBuf) -> Unlocker {
 		let path = path.clone();
 		Box::pin(async move {
 			let mut opened = opened.lock().await;
-			if let Some((key, service)) = &*opened {
-				let key = key.clone();
-				let right =
-					tokio::task::spawn_blocking(move || key.verify(&passphrase)).await.unwrap_or(false);
+			if let Some((storage, service)) = &*opened {
+				let storage = storage.clone();
+				let right = tokio::task::spawn_blocking(move || storage.verify_passphrase(&passphrase))
+					.await
+					.unwrap_or(false);
 				return if right { Ok(service.clone()) } else { Err(UnlockError::WrongPassphrase) };
 			}
-			let storage = tokio::task::spawn_blocking(move || EncryptedStorage::unlock(&path, &passphrase))
-				.await
-				.map_err(|e| UnlockError::Failed(e.to_string()))?
-				.map_err(|e| match e {
-					ProfileError::WrongPassphrase => UnlockError::WrongPassphrase,
-					other => UnlockError::Failed(other.to_string()),
-				})?;
-			let key = storage.key().clone();
-			let service = open_service(storage).await.map_err(|e| UnlockError::Failed(e.to_string()))?;
-			*opened = Some((key, service.clone()));
+			let storage = open_storage(&path, passphrase).await.map_err(|e| match e {
+				SecureStorageError::WrongPassphrase => UnlockError::WrongPassphrase,
+				other => UnlockError::Failed(other.to_string()),
+			})?;
+			let storage = Arc::new(storage);
+			let service =
+				open_service(storage.clone()).await.map_err(|e| UnlockError::Failed(e.to_string()))?;
+			*opened = Some((storage, service.clone()));
 			Ok(service)
 		})
 	})
@@ -228,28 +240,25 @@ async fn serve(cli: Cli) -> Result<(), BoxError> {
 		}
 	};
 	let app_encryption = !cli.no_app_encryption;
-	let encrypted = profile::is_encrypted(&read_json(&cli.storage)?);
-	let mode = match (encrypted, cli.unlock) {
-		(false, Some(_)) => {
-			return Err("--unlock needs an encrypted session file: run `linejs-serve encrypt` first".into());
-		}
-		(false, None) => None,
-		(true, mode) => Some(mode.unwrap_or(UnlockMode::Browser)),
-	};
-	if mode == Some(UnlockMode::Browser) && !app_encryption {
+	let mut mode = cli.unlock.unwrap_or(UnlockMode::Browser);
+	if mode == UnlockMode::Browser && !app_encryption {
 		return Err("unlocking in the browser needs the page's encryption: drop --no-app-encryption, or pass --unlock startup".into());
 	}
 
-	let (service, unlock) = match mode {
-		None => (Some(open_service(FileStorage::new(&cli.storage)?).await?), None),
-		Some(UnlockMode::Startup) => {
-			let pass = passphrase("Passphrase for the session file: ", false)?;
-			let path = cli.storage.clone();
+	let (service, unlock) = match EncryptedFileStorage::state(&cli.storage)? {
+		FileState::Missing => return Err(missing(&cli.storage)),
+		// The passphrase was just typed here: no need to ask again in the
+		// browser this time.
+		FileState::Plain => {
+			mode = UnlockMode::Startup;
+			(Some(open_service(migrate(&cli.storage).await?).await?), None)
+		}
+		FileState::Encrypted if mode == UnlockMode::Startup => {
 			let storage =
-				tokio::task::spawn_blocking(move || EncryptedStorage::unlock(&path, &pass)).await??;
+				open_storage(&cli.storage, passphrase("Passphrase for the session file: ")?).await?;
 			(Some(open_service(storage).await?), None)
 		}
-		Some(UnlockMode::Browser) => (None, Some(browser_unlocker(cli.storage.clone()))),
+		FileState::Encrypted => (None, Some(browser_unlocker(cli.storage.clone()))),
 	};
 
 	let server = WebServer::new(
@@ -276,8 +285,8 @@ async fn serve(cli: Cli) -> Result<(), BoxError> {
 		(token, true) => println!("Open {url}#token={token}"),
 		(_, false) => println!("Open {url} and sign in with your token"),
 	}
-	if mode == Some(UnlockMode::Browser) {
-		println!("The session file is encrypted: the browser asks for its passphrase.");
+	if mode == UnlockMode::Browser {
+		println!("The browser asks for the session file's passphrase at sign-in.");
 	}
 	if !loopback {
 		eprintln!(

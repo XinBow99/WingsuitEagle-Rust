@@ -1063,6 +1063,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "linejs-chat"
+version = "0.1.0"
+dependencies = [
+ "linejs",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "linejs-codegen"
 version = "0.1.0"
 dependencies = [
@@ -1081,11 +1091,11 @@ dependencies = [
  "futures-util",
  "hkdf",
  "linejs",
+ "linejs-chat",
  "p256",
  "rand",
  "reqwest",
  "rpassword",
- "scrypt",
  "serde",
  "serde_json",
  "sha2",
@@ -1093,7 +1103,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tower",
- "unicode-normalization",
 ]
 
 [[package]]

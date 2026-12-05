@@ -71,7 +71,7 @@ keeps it encrypted with a passphrase:
 - `open` creates a missing file, and encrypts a plain one (from
   `FileStorage` or an older version) in place. `change_passphrase` wraps
   the same data key again.
-- The examples take the passphrase from
+- The examples and `linejs-serve` take the passphrase from
   `LINEJS_PROFILE_PASSPHRASE` or ask for it.
 
 A plain file that was synced or backed up before it was encrypted (for
@@ -173,11 +173,11 @@ cargo run -p linejs-serve                  # prints http://127.0.0.1:8787/#token
 - The page encrypts every API call, picture and event itself (ECDH P-256
   bound to the token, then AES-256-GCM), byte for byte as WingsuitEagle's
   `secure-channel.ts`; the token never crosses the wire.
-- `linejs-serve encrypt` seals `storage.json` with a passphrase (scrypt,
-  AES-256-GCM, WingsuitEagle's `linejs-profile+enc` format). The server
-  then starts locked and every browser sign-in sends the passphrase
-  through the encrypted channel (`--unlock startup` asks once at start
-  instead). `linejs-serve decrypt` undoes it.
+- The session file stays encrypted: the server starts locked and every
+  browser sign-in sends the passphrase through the encrypted channel
+  (`--unlock startup` asks once at start instead). A plain session file
+  is encrypted on first start; `linejs-serve change-passphrase` changes
+  the passphrase.
 - It listens on 127.0.0.1 and speaks plain HTTP; browsers allow the page's
   encryption only on localhost or HTTPS.
 
