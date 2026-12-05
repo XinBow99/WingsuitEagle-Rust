@@ -8,7 +8,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
-repository = "https://github.com/evex-dev/linejs"
+repository = "https://github.com/XinBow99/WingsuitEagle-Rust"
 
 [workspace.dependencies]
 linejs-thrift = { path = "crates/linejs-thrift", version = "0.1.0" }
