@@ -52,6 +52,8 @@ pub enum Error {
 	Obs(String),
 	#[error("storage: {0}")]
 	Storage(#[from] std::io::Error),
+	#[error("session file: {0}")]
+	SecureStorage(#[from] crate::secure_storage::SecureStorageError),
 	#[error(transparent)]
 	Json(#[from] serde_json::Error),
 }

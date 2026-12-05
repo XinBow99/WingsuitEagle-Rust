@@ -44,6 +44,7 @@ mod obs;
 mod polling;
 mod qr_login;
 mod request;
+pub mod secure_storage;
 pub mod storage;
 mod talk;
 
@@ -57,6 +58,7 @@ pub use login_keys::E2EEKeyPair;
 pub use obs::{MediaFile, MediaKind, Obs, UploadMedia};
 pub use polling::{SyncState, TalkPoller};
 pub use qr_login::{QrLoginEvent, QrLoginOptions};
+pub use secure_storage::{EncryptedFileStorage, FileState, Opened, SecureStorageError};
 pub use storage::{FileStorage, MemoryStorage, Storage};
 pub use talk::{SYNC_PATH, SendMessage, SyncOptions, TALK_PATH, Talk, reply_target};
 

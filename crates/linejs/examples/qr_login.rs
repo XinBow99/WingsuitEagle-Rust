@@ -7,16 +7,19 @@
 //!
 //! Scan the code with the LINE app's QR code reader. On the first login the
 //! phone also asks for the PIN printed here. The token, refresh token, QR
-//! certificate and E2EE keys go to `storage.json`; `echo_bot` picks the
+//! certificate and E2EE keys go to `storage.json`, encrypted with a
+//! passphrase it asks for (or `$LINEJS_PROFILE_PASSPHRASE`); `echo_bot` picks the
 //! session up from there.
 
-use linejs::{Client, Device, FileStorage, QrLoginEvent, Storage};
+mod shared;
+
+use linejs::{Client, Device, QrLoginEvent, Storage};
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 
 #[tokio::main]
 async fn main() -> linejs::Result<()> {
-	let storage = FileStorage::new("storage.json")?;
+	let storage = shared::open_storage()?;
 	// LINE keeps one session per device type: logging in as DESKTOPWIN logs
 	// out LINE for Windows, and the other way round. LINE_DEVICE picks
 	// another, such as IOSIPAD or DESKTOPMAC.
@@ -29,12 +32,7 @@ async fn main() -> linejs::Result<()> {
 	// The token works only with this device type; echo_bot reads it back.
 	storage.set("device", device.as_str().into())?;
 	let client = Client::builder(device).storage(storage).build()?;
-	let c = client.clone();
-	client.on_auth_token_update(move |token| {
-		if let Err(e) = c.storage().set("authToken", token.into()) {
-			eprintln!("saving token: {e}");
-		}
-	});
+	shared::save_rotated_tokens(&client);
 
 	let profile = client
 		.login_with_qr(|event| match event {

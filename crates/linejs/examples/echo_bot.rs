@@ -6,19 +6,22 @@
 //!
 //! The first run needs `LINE_AUTH_TOKEN` (a bare token, or the access and
 //! refresh JWTs on two lines). Later runs reuse the token saved in
-//! `storage.json`, which also keeps the refresh token and sync revisions.
+//! `storage.json`, which also keeps the refresh token and sync revisions,
+//! encrypted with a passphrase (`$LINEJS_PROFILE_PASSPHRASE` or a prompt).
 //!
 //! Chats with Letter Sealing (E2EE) on need the account's E2EE keys,
 //! which only QR login hands over: run the `qr_login` example first.
 
+mod shared;
+
 use std::path::Path;
 
 use linejs::types::{ContentType, OpType};
-use linejs::{Client, Device, FileStorage, Storage, SyncState};
+use linejs::{Client, Device, Storage, SyncState};
 
 #[tokio::main]
 async fn main() -> linejs::Result<()> {
-	let storage = FileStorage::new("storage.json")?;
+	let storage = shared::open_storage()?;
 	let saved_token = storage.get_string("authToken")?;
 	let saved_sync: Option<SyncState> =
 		storage.get("syncState")?.and_then(|v| serde_json::from_value(v).ok());
@@ -29,13 +32,7 @@ async fn main() -> linejs::Result<()> {
 		None => Device::DesktopWin,
 	};
 	let client = Client::builder(device).storage(storage).build()?;
-	// Persist rotated and refreshed tokens.
-	let c = client.clone();
-	client.on_auth_token_update(move |token| {
-		if let Err(e) = c.storage().set("authToken", token.into()) {
-			eprintln!("saving token: {e}");
-		}
-	});
+	shared::save_rotated_tokens(&client);
 
 	let token = match std::env::var("LINE_AUTH_TOKEN") {
 		Ok(t) => t,

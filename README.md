@@ -22,13 +22,14 @@ An unofficial LINE client library for Rust, ported from
 
 ```rust
 use linejs::types::OpType;
-use linejs::{Client, Device, FileStorage};
+use linejs::{Client, Device, EncryptedFileStorage};
 
 #[tokio::main]
 async fn main() -> linejs::Result<()> {
-    let client = Client::builder(Device::DesktopWin)
-        .storage(FileStorage::new("storage.json")?)
-        .build()?;
+    // The session (tokens, E2EE keys) is kept encrypted with a passphrase.
+    let passphrase = std::env::var("LINEJS_PROFILE_PASSPHRASE").unwrap();
+    let (storage, _) = EncryptedFileStorage::open("storage.json", &passphrase)?;
+    let client = Client::builder(Device::DesktopWin).storage(storage).build()?;
     let me = client.login_with_token(&std::env::var("LINE_AUTH_TOKEN").unwrap()).await?;
     println!("logged in as {:?}", me.display_name);
 
@@ -50,12 +51,32 @@ async fn main() -> linejs::Result<()> {
 Runnable examples:
 
 ```sh
-cargo run -p linejs --example qr_login        # log in, session saved to storage.json
+cargo run -p linejs --example qr_login        # log in, session saved (encrypted) to storage.json
 cargo run -p linejs --example echo_bot        # reuses storage.json; saves media to downloads/
 cargo run -p linejs --example chat            # list friends and groups, chat with one
 cargo run -p linejs --example send_file -- <mid> <path>
 LINE_AUTH_TOKEN=... cargo run -p linejs --example profile
 ```
+
+### Session file
+
+The session holds the auth and refresh tokens and the E2EE private keys:
+whoever reads it can read and send your messages. `EncryptedFileStorage`
+keeps it encrypted with a passphrase:
+
+- scrypt (N = 2^17, a random 16-byte salt) turns the passphrase into a
+  key that wraps a random data key; AES-256-GCM seals the JSON with it,
+  with a fresh IV on every save. The format is WingsuitEagle's
+  `linejs-profile+enc`.
+- `open` creates a missing file, and encrypts a plain one (from
+  `FileStorage` or an older version) in place. `change_passphrase` wraps
+  the same data key again.
+- The examples take the passphrase from
+  `LINEJS_PROFILE_PASSPHRASE` or ask for it.
+
+A plain file that was synced or backed up before it was encrypted (for
+example in a OneDrive folder) may still sit in that service's version
+history: delete those versions, or log in again for a new token.
 
 ### QR code login
 
@@ -217,7 +238,8 @@ Ported from linejs:
 - E2EE media upload and download (images, GIFs, videos, audio, files),
   and plain media download (`Obs::fetch_media` handles both).
   The E2EE crypto is tested against fixtures made from linejs's formulas.
-- `MemoryStorage`, and `FileStorage` in linejs's file format.
+- `MemoryStorage`, `FileStorage` in linejs's file format, and
+  `EncryptedFileStorage` (passphrase, scrypt and AES-256-GCM).
 
 Not ported yet: plain (non-E2EE) media upload, sending stickers, email
 login, Square, LEGY push, Timeline, LIFF and calls.

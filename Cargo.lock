@@ -1048,13 +1048,17 @@ dependencies = [
  "qrcode",
  "rand",
  "reqwest",
+ "rpassword",
  "rsa",
+ "scrypt",
  "serde",
  "serde_json",
  "sha1",
  "sha2",
+ "subtle",
  "thiserror",
  "tokio",
+ "unicode-normalization",
  "x25519-dalek",
 ]
 

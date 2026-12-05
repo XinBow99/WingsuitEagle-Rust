@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
@@ -17,6 +17,23 @@ pub trait Storage: Send + Sync {
 
 	fn get_string(&self, key: &str) -> io::Result<Option<String>> {
 		Ok(self.get(key)?.and_then(|v| v.as_str().map(String::from)))
+	}
+}
+
+/// Shared storage: keep a handle (for example to an
+/// [`EncryptedFileStorage`](crate::EncryptedFileStorage), to check its
+/// passphrase later) while the client uses it.
+impl<T: Storage + ?Sized> Storage for Arc<T> {
+	fn get(&self, key: &str) -> io::Result<Option<Value>> {
+		(**self).get(key)
+	}
+
+	fn set(&self, key: &str, value: Value) -> io::Result<()> {
+		(**self).set(key, value)
+	}
+
+	fn delete(&self, key: &str) -> io::Result<()> {
+		(**self).delete(key)
 	}
 }
 
