@@ -13,9 +13,12 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Debug, Clone)]
 pub struct Request {
+	pub method: String,
 	pub path: String,
 	pub headers: HashMap<String, String>,
 	pub call: Message,
+	/// The raw body; for media requests, the object.
+	pub body: Vec<u8>,
 }
 
 pub struct Response {
@@ -40,11 +43,20 @@ impl Response {
 	pub fn status(status: u16) -> Self {
 		Self { status, headers: Vec::new(), result: Struct::new(), raw: Some(b"gone".to_vec()) }
 	}
+	/// A media server answer: an upload's object id, or a download.
+	pub fn media(status: u16, object_id: Option<&str>, body: Vec<u8>) -> Self {
+		let headers = object_id.map(|id| ("x-obs-oid", id.to_string())).into_iter().collect();
+		Self { status, headers, result: Struct::new(), raw: Some(body) }
+	}
 }
 
 /// The encrypted gateway. It answers 404, as LINE's does for some accounts;
 /// its requests are logged as calls named `LEGY_PATH`.
 pub const LEGY_PATH: &str = "/enc";
+
+/// Requests to the media server (paths under `/r/`) are logged as calls
+/// named this.
+pub const OBS_CALL: &str = "obs";
 
 type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 
@@ -82,6 +94,7 @@ impl Server {
 			.endpoint(&self.url)
 			.legy(LegyMode::Auto)
 			.legy_endpoint(format!("{}{LEGY_PATH}", self.url))
+			.obs_endpoint(&self.url)
 			.build()
 			.unwrap()
 	}
@@ -109,7 +122,9 @@ pub async fn serve(mut sock: TcpStream, handler: Handler, log: Arc<Mutex<Vec<Req
 		};
 		let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
 		let mut lines = head.split("\r\n");
-		let path = lines.next().unwrap().split(' ').nth(1).unwrap().to_string();
+		let mut request_line = lines.next().unwrap().split(' ');
+		let method = request_line.next().unwrap().to_string();
+		let path = request_line.next().unwrap().to_string();
 		let headers: HashMap<String, String> = lines
 			.filter_map(|l| l.split_once(": "))
 			.map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
@@ -123,12 +138,16 @@ pub async fn serve(mut sock: TcpStream, handler: Handler, log: Arc<Mutex<Vec<Req
 		let body: Vec<u8> = buf.drain(..head_end + len).skip(head_end).collect();
 		if path == LEGY_PATH {
 			let call = Message::call(LEGY_PATH, Struct::new());
-			log.lock().unwrap().push(Request { path, headers, call });
+			log.lock().unwrap().push(Request { method, path, headers, call, body });
 			sock.write_all(b"HTTP/1.1 404 X\r\ncontent-length: 0\r\n\r\n").await.unwrap();
 			continue;
 		}
-		let call = Protocol::Compact.decode_message(&body).expect("client sent compact thrift");
-		let req = Request { path, headers, call };
+		let call = if path.starts_with("/r/") {
+			Message::call(OBS_CALL, Struct::new())
+		} else {
+			Protocol::Compact.decode_message(&body).expect("client sent compact thrift")
+		};
+		let req = Request { method, path, headers, call, body };
 		log.lock().unwrap().push(req.clone());
 
 		let res = handler(&req);

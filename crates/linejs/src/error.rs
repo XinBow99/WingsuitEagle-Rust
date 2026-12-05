@@ -46,6 +46,10 @@ pub enum Error {
 	LoginTimeout(String),
 	#[error("E2EE: {0}")]
 	E2EE(String),
+	/// A media upload or download failed. The message names no URLs: OBS
+	/// error pages carry signed ones.
+	#[error("media server: {0}")]
+	Obs(String),
 	#[error("storage: {0}")]
 	Storage(#[from] std::io::Error),
 	#[error(transparent)]

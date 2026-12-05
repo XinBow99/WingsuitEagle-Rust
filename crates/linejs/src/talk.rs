@@ -159,7 +159,7 @@ impl Talk<'_> {
 		self.send_raw(msg, Some(chunks)).await
 	}
 
-	async fn send_raw(&self, msg: SendMessage, chunks: Option<Vec<Vec<u8>>>) -> Result<Message> {
+	pub(crate) async fn send_raw(&self, msg: SendMessage, chunks: Option<Vec<Vec<u8>>>) -> Result<Message> {
 		let reply = msg.related_message_id.is_some();
 		let message = Message {
 			to: Some(msg.to),

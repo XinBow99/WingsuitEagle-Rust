@@ -27,7 +27,9 @@ sha2 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 curve25519-dalek = "4.1"
 aes-gcm = "0.10"
+ctr = "0.9"
+hkdf = "0.12"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "io-util", "io-std"] }
 qrcode = { version = "0.14", default-features = false }

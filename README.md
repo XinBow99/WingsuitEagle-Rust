@@ -50,7 +50,8 @@ Runnable examples:
 
 ```sh
 cargo run -p linejs --example qr_login        # log in, session saved to storage.json
-cargo run -p linejs --example echo_bot        # reuses storage.json
+cargo run -p linejs --example echo_bot        # reuses storage.json; saves media to downloads/
+cargo run -p linejs --example send_file -- <mid> <path>
 LINE_AUTH_TOKEN=... cargo run -p linejs --example profile
 ```
 
@@ -105,6 +106,33 @@ This covers text and location messages in 1:1 chats, groups and rooms:
 The account's own keys come from QR login, so a session started from a
 bare auth token cannot encrypt unless its storage already holds them.
 
+### E2EE media
+
+Images, GIFs, videos, audio and files go through OBS, LINE's media
+server, as in linejs's `uploadMediaByE2EE` and `downloadMediaByE2EE`:
+
+```rust
+use linejs::{MediaKind, UploadMedia};
+
+let upload = UploadMedia::new(to, MediaKind::Image, std::fs::read("cat.jpg")?).file_name("cat.jpg");
+client.obs().send_media(upload).await?;
+
+// An incoming image, video, audio or file message:
+if let Some(file) = client.obs().download_media(&msg).await? {
+    std::fs::write(&file.file_name, &file.data)?;
+}
+```
+
+- The media is encrypted with a fresh key material: HKDF-SHA256, then
+  AES-256-CTR and an HMAC-SHA256 tag. The key material travels in the
+  E2EE message.
+- Videos carry the tag over 128 KiB chunks, plus the `__ud-hash` object
+  that LINE players check while streaming.
+- Images upload a preview: the given one, or the image itself.
+
+The file name in a downloaded message comes from the sender: strip any
+directories before using it as a path.
+
 ### Token login
 
 `login_with_token` accepts what linejs's `authToken` option does: a bare
@@ -153,12 +181,13 @@ Ported from linejs:
   `get_all_contact_ids`, `get_chats`, `get_all_chat_mids`.
 - `sync` polling (`TalkPoller`, also as a `Stream`).
 - E2EE text and location messages, v2 (AES-256-GCM) and v1 to decrypt,
-  with group key fetch, registration and rotation (tested against
-  fixtures made from linejs's formulas).
+  with group key fetch, registration and rotation.
+- E2EE media upload and download (images, GIFs, videos, audio, files).
+  The E2EE crypto is tested against fixtures made from linejs's formulas.
 - `MemoryStorage`, and `FileStorage` in linejs's file format.
 
-Not ported yet: E2EE media (images, files, ...), email login, Square, LEGY
-push, OBS media, Timeline, LIFF and calls.
+Not ported yet: plain (non-E2EE) media, stickers, email login, Square,
+LEGY push, Timeline, LIFF and calls.
 
 ## Development
 

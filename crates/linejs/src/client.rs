@@ -15,6 +15,8 @@ use crate::storage::{MemoryStorage, Storage};
 use crate::{Error, Result};
 
 pub const DEFAULT_ENDPOINT: &str = "legy.line-apps.com";
+/// Where media (OBS objects) are uploaded and downloaded.
+pub const DEFAULT_OBS_ENDPOINT: &str = "https://obs.line-apps.com";
 
 /// When to send requests through the LEGY encrypted gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -46,6 +48,8 @@ pub(crate) struct Inner {
 	pub(crate) base_url: String,
 	pub(crate) legy: LegyMode,
 	pub(crate) legy_endpoint: String,
+	/// Scheme and host of the media server.
+	pub(crate) obs_endpoint: String,
 	pub(crate) cipher: LegyCipher,
 	/// Set once the encrypted gateway answered 404 in [`LegyMode::Auto`].
 	pub(crate) legy_unavailable: AtomicBool,
@@ -66,6 +70,7 @@ pub struct ClientBuilder {
 	endpoint: String,
 	legy: LegyMode,
 	legy_endpoint: String,
+	obs_endpoint: String,
 	storage: Option<Arc<dyn Storage>>,
 	timeout: Duration,
 	long_timeout: Duration,
@@ -94,6 +99,12 @@ impl ClientBuilder {
 	/// Encrypted gateway URL. Default: `https://gf.line.naver.jp/enc`.
 	pub fn legy_endpoint(mut self, url: impl Into<String>) -> Self {
 		self.legy_endpoint = url.into();
+		self
+	}
+
+	/// The media server, by default [`DEFAULT_OBS_ENDPOINT`].
+	pub fn obs_endpoint(mut self, url: impl Into<String>) -> Self {
+		self.obs_endpoint = url.into().trim_end_matches('/').to_string();
 		self
 	}
 
@@ -140,6 +151,7 @@ impl ClientBuilder {
 				},
 				legy: self.legy,
 				legy_endpoint: self.legy_endpoint,
+				obs_endpoint: self.obs_endpoint,
 				legy_unavailable: AtomicBool::new(false),
 				cipher: LegyCipher::new(),
 				storage: self.storage.unwrap_or_else(|| Arc::new(MemoryStorage::new())),
@@ -164,6 +176,7 @@ impl Client {
 			endpoint: DEFAULT_ENDPOINT.to_string(),
 			legy: LegyMode::Auto,
 			legy_endpoint: legy::DEFAULT_ENDPOINT.to_string(),
+			obs_endpoint: DEFAULT_OBS_ENDPOINT.to_string(),
 			storage: None,
 			timeout: Duration::from_secs(30),
 			long_timeout: Duration::from_secs(180),

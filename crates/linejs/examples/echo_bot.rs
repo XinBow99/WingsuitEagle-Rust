@@ -11,7 +11,9 @@
 //! Chats with Letter Sealing (E2EE) on need the account's E2EE keys,
 //! which only QR login hands over: run the `qr_login` example first.
 
-use linejs::types::OpType;
+use std::path::Path;
+
+use linejs::types::{ContentType, OpType};
 use linejs::{Client, Device, FileStorage, Storage, SyncState};
 
 #[tokio::main]
@@ -61,6 +63,31 @@ async fn main() -> linejs::Result<()> {
 			eprintln!("cannot decrypt {}: {e}", msg.id.as_deref().unwrap_or("?"));
 		}
 		println!("{}: {}", msg.from.as_deref().unwrap_or("?"), msg.text.as_deref().unwrap_or("<no text>"));
+		// E2EE images, videos, audio and files go to downloads/.
+		if matches!(
+			msg.content_type,
+			Some(ContentType::IMAGE | ContentType::VIDEO | ContentType::AUDIO | ContentType::FILE)
+		) {
+			match client.obs().download_media(&msg).await {
+				Ok(Some(file)) => {
+					let name =
+						Path::new(&file.file_name).file_name().map(|n| n.to_string_lossy().into_owned());
+					let path = Path::new("downloads").join(format!(
+						"{}-{}",
+						msg.id.as_deref().unwrap_or("?"),
+						name.unwrap_or_default()
+					));
+					let saved =
+						std::fs::create_dir_all("downloads").and_then(|()| std::fs::write(&path, &file.data));
+					match saved {
+						Ok(()) => println!("saved {}", path.display()),
+						Err(e) => eprintln!("saving {}: {e}", path.display()),
+					}
+				}
+				Ok(None) => {}
+				Err(e) => eprintln!("cannot download {}: {e}", msg.id.as_deref().unwrap_or("?")),
+			}
+		}
 		if msg.text.as_deref() == Some("ping") {
 			if let Err(e) = client.talk().reply_text(&msg, "pong").await {
 				eprintln!("reply failed: {e}");

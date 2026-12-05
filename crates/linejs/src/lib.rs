@@ -27,8 +27,8 @@
 //!
 //! Scope of this version: QR code and auth-token login (with v3 refresh), the plain
 //! and LEGY-encrypted transports, a typed TalkService subset, `sync`
-//! polling, E2EE (Letter Sealing) text and location messages, and
-//! [`Client::call`] for any other method in the schema. E2EE media, email
+//! polling, E2EE (Letter Sealing) messages and media, and
+//! [`Client::call`] for any other method in the schema. Plain media, email
 //! login, Square and push are not ported yet.
 
 pub mod auth_token;
@@ -38,6 +38,8 @@ mod e2ee;
 mod error;
 mod legy;
 mod login_keys;
+mod mime;
+mod obs;
 mod polling;
 mod qr_login;
 mod request;
@@ -45,11 +47,12 @@ pub mod storage;
 mod talk;
 
 pub use auth_token::AuthTokenCredential;
-pub use client::{Client, ClientBuilder, DEFAULT_ENDPOINT, LegyMode};
+pub use client::{Client, ClientBuilder, DEFAULT_ENDPOINT, DEFAULT_OBS_ENDPOINT, LegyMode};
 pub use device::{Device, DeviceDetails, UnknownDevice};
 pub use e2ee::{E2EE, GroupKey};
 pub use error::{Error, Result, ServerError, ServerException};
 pub use login_keys::E2EEKeyPair;
+pub use obs::{MediaFile, MediaKind, Obs, UploadMedia};
 pub use polling::{SyncState, TalkPoller};
 pub use qr_login::{QrLoginEvent, QrLoginOptions};
 pub use storage::{FileStorage, MemoryStorage, Storage};

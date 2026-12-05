@@ -17,7 +17,7 @@ use linejs::types::{
 	ContentType, E2EENegotiationResult, ErrorCode, Location, MIDType, Message, Pb1_C13097n4, Pb1_U3,
 	TalkException, registerE2EEGroupKey_args, sendMessage_args,
 };
-use linejs::{E2EEKeyPair, SendMessage};
+use linejs::{E2EEKeyPair, MediaKind, SendMessage, UploadMedia};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret, x25519};
 
@@ -400,4 +400,184 @@ async fn registers_a_key_pair_on_request() {
 	// It is the current key now, without asking the server.
 	assert_eq!(client.e2ee().self_key().await.unwrap(), key);
 	assert_eq!(server.calls(), ["getProfile", "registerE2EEPublicKey"]);
+}
+
+type Objects = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+/// The media server: stores uploads under `OID1` and serves them back.
+fn media_server(objects: &Objects, req: &common::Request) -> Response {
+	assert_eq!(req.headers["x-line-access"], "legacy-opaque-token");
+	let name = req.path.rsplit('/').next().unwrap().to_string();
+	if req.method == "GET" {
+		assert!(req.headers.contains_key("x-talk-meta"));
+		return match objects.lock().unwrap().get(&name) {
+			Some(data) => Response::media(200, None, data.clone()),
+			None => Response::media(404, None, b"<html>expired</html>".to_vec()),
+		};
+	}
+	use base64::Engine as _;
+	let params = base64::engine::general_purpose::STANDARD.decode(&req.headers["x-obs-params"]).unwrap();
+	let params: serde_json::Value = serde_json::from_slice(&params).unwrap();
+	assert_eq!((params["type"].as_str(), params["ver"].as_str()), (Some("file"), Some("2.0")));
+	// The media is named by a temporary id until the server gives it one.
+	let key = if name.starts_with("reqid-") { "OID1".to_string() } else { name.clone() };
+	objects.lock().unwrap().insert(key, req.body.clone());
+	objects.lock().unwrap().insert(format!("params:{name}"), params.to_string().into_bytes());
+	objects
+		.lock()
+		.unwrap()
+		.insert(format!("content-type:{name}"), req.headers["content-type"].clone().into_bytes());
+	Response::media(201, Some("OID1"), Vec::new())
+}
+
+fn obs_paths(server: &Server) -> Vec<String> {
+	server
+		.requests()
+		.into_iter()
+		.filter(|r| r.call.name == common::OBS_CALL)
+		.map(|r| format!("{} {}", r.method, r.path))
+		.collect()
+}
+
+#[tokio::test]
+async fn sends_and_downloads_an_e2ee_image() {
+	let objects: Objects = Arc::default();
+	let store = objects.clone();
+	let server = Server::start(move |req| match req.call.name.as_str() {
+		"getProfile" => Response::ok(profile("Alice")),
+		"getE2EEPublicKeys" => {
+			Response::ok(Value::List { elem: TType::Struct, items: vec![key_value(&alice())] })
+		}
+		"negotiateE2EEPublicKey" => negotiated(&bob()),
+		common::OBS_CALL => media_server(&store, req),
+		"sendMessage" => {
+			let msg = sent(req);
+			assert_eq!(msg.content_type, Some(ContentType::IMAGE));
+			let meta = msg.content_metadata.clone().unwrap();
+			let size = store.lock().unwrap()["OID1"].len();
+			assert_eq!((meta["SID"].as_str(), meta["OID"].as_str()), ("emi", "OID1"));
+			assert_eq!(meta["FILE_SIZE"], size.to_string());
+			assert_eq!(meta["e2eeVersion"], "2");
+			assert_eq!(
+				meta["MEDIA_CONTENT_INFO"],
+				format!(r#"{{"category":"original","fileSize":{size},"extension":"jpg","animated":false}}"#)
+			);
+			assert!(!meta.contains_key("contentType"));
+			// Bob reads the key material; image is content type 1 in the AAD.
+			let payload = open(
+				&x25519(bob().private_key, alice().public_key),
+				BOB,
+				ME,
+				1,
+				msg.chunks.as_ref().unwrap(),
+			);
+			assert_eq!(payload["fileName"], "cat.jpg");
+			assert_eq!(payload["keyMaterial"].as_str().map(str::len), Some(44));
+			echo(msg)
+		}
+		other => panic!("unexpected {other}"),
+	})
+	.await;
+	let client = logged_in(&server).await;
+
+	let picture: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+	let upload = UploadMedia::new(BOB, MediaKind::Image, picture.clone()).file_name("cat.jpg");
+	let mut message = client.obs().send_media(upload).await.unwrap();
+	let paths = obs_paths(&server);
+	assert_eq!(paths.len(), 2, "{paths:?}");
+	assert!(paths[0].starts_with("POST /r/talk/emi/reqid-"), "{paths:?}");
+	assert_eq!(paths[1], "POST /r/talk/emi/OID1__ud-preview");
+	{
+		let objects = objects.lock().unwrap();
+		assert_ne!(objects["OID1"], picture, "uploaded encrypted");
+		// Without a preview, the image is its own.
+		assert_eq!(objects["OID1__ud-preview"], objects["OID1"]);
+		let reqid = paths[0].rsplit('/').next().unwrap();
+		assert_eq!(objects[&format!("content-type:{reqid}")], b"application/octet-stream");
+	}
+
+	// The message as it syncs back: ours, to Bob.
+	message.from = Some(ME.into());
+	let file = client.obs().download_media(&message).await.unwrap().unwrap();
+	assert_eq!(file.file_name, "cat.jpg");
+	assert_eq!(file.data, picture);
+	assert_eq!(obs_paths(&server).last().unwrap(), "GET /r/talk/emi/OID1");
+
+	// An expired object is an error that names no URL.
+	objects.lock().unwrap().remove("OID1");
+	let err = client.obs().download_media(&message).await.unwrap_err();
+	assert_eq!(err.to_string(), "media server: download failed: HTTP 404");
+	// A plain message has nothing to download.
+	assert_eq!(client.obs().download_media(&Message::default()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn sends_videos_with_chunk_tags_and_hashes() {
+	let objects: Objects = Arc::default();
+	let store = objects.clone();
+	let server = Server::start(move |req| match req.call.name.as_str() {
+		"getProfile" => Response::ok(profile("Alice")),
+		"getE2EEPublicKeys" => {
+			Response::ok(Value::List { elem: TType::Struct, items: vec![key_value(&alice())] })
+		}
+		"negotiateE2EEPublicKey" => negotiated(&bob()),
+		common::OBS_CALL => media_server(&store, req),
+		"sendMessage" => {
+			let msg = sent(req);
+			assert_eq!(msg.content_type, Some(ContentType::VIDEO));
+			let meta = msg.content_metadata.clone().unwrap();
+			let size = store.lock().unwrap()["OID1"].len();
+			// Counted without the tag.
+			assert_eq!(meta["FILE_SIZE"], (size - 32).to_string());
+			assert_eq!(
+				(meta["SID"].as_str(), meta["e2eeMark"].as_str(), meta["contentType"].as_str()),
+				("emv", "2", "2")
+			);
+			assert_eq!(meta["DURATION"], "1500");
+			assert!(!meta.contains_key("MEDIA_CONTENT_INFO"));
+			let payload = open(
+				&x25519(bob().private_key, alice().public_key),
+				BOB,
+				ME,
+				2,
+				msg.chunks.as_ref().unwrap(),
+			);
+			assert_eq!(payload["fileName"], "clip.mp4");
+			echo(msg)
+		}
+		other => panic!("unexpected {other}"),
+	})
+	.await;
+	let client = logged_in(&server).await;
+
+	let video: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+	let upload =
+		UploadMedia::new(BOB, MediaKind::Video, video.clone()).file_name("clip.mp4").duration_ms(1500);
+	let mut message = client.obs().send_media(upload).await.unwrap();
+
+	let paths = obs_paths(&server);
+	assert_eq!(paths.len(), 2, "{paths:?}");
+	assert_eq!(paths[1], "POST /r/talk/emv/OID1__ud-hash");
+	{
+		let objects = objects.lock().unwrap();
+		let reqid = paths[0].rsplit('/').next().unwrap();
+		// Stored under its name and type, for streaming.
+		assert_eq!(objects[&format!("content-type:{reqid}")], b"video/mp4");
+		let params: serde_json::Value = serde_json::from_slice(&objects[&format!("params:{reqid}")]).unwrap();
+		assert_eq!(params["name"], "clip.mp4");
+		// The hash object: SHA-256 of each 128 KiB of ciphertext.
+		let ciphertext = &objects["OID1"][..objects["OID1"].len() - 32];
+		let digests: Vec<u8> =
+			ciphertext.chunks(128 * 1024).flat_map(|c| Sha256::digest(c).to_vec()).collect();
+		assert_eq!(digests.len(), 64);
+		assert_eq!(objects["OID1__ud-hash"], digests);
+	}
+
+	message.from = Some(ME.into());
+	let file = client.obs().download_media(&message).await.unwrap().unwrap();
+	assert_eq!(file.data, video);
+	assert_eq!(file.file_name, "clip.mp4");
+
+	let room = UploadMedia::new("r_room", MediaKind::File, vec![1]);
+	assert!(matches!(client.obs().send_media(room).await, Err(linejs::Error::InvalidArgument(_))));
 }
