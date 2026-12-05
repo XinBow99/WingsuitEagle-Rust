@@ -1089,7 +1089,7 @@ mod tests {
 	}
 
 	fn service() -> Arc<ChatService> {
-		Arc::new(ChatService::new(linejs::Client::new(linejs::Device::DesktopWin).unwrap()))
+		Arc::new(ChatService::new(linerust::Client::new(linerust::Device::DesktopWin).unwrap()))
 	}
 
 	async fn call(router: &Router, request: axum::http::Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {

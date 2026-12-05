@@ -13,7 +13,7 @@ name = "linejs-serve"
 path = "src/main.rs"
 
 [dependencies]
-linejs.workspace = true
+linerust.workspace = true
 linejs-chat = { path = "../linejs-chat" }
 serde.workspace = true
 serde_json.workspace = true

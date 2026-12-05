@@ -17,7 +17,7 @@ Clients for LINE written in Rust, on the
 | [`linejs-chat`](crates/linejs-chat) | The chat model the clients share: chat list, message logs, sending, live messages |
 
 The library comes from linerust as a git dependency (see `Cargo.toml`);
-`Cargo.lock` pins its commit. `cargo update -p linejs` moves to its latest
+`Cargo.lock` pins its commit. `cargo update -p linerust` moves to its latest
 `main`.
 
 ## Web client
@@ -74,10 +74,17 @@ and point Cargo at it in `.cargo/config.toml` (not committed):
 
 ```toml
 [patch."https://github.com/XinBow99/linerust"]
-linejs = { path = "../linerust/crates/linejs" }
+linerust = { path = "../linerust/crates/linerust" }
 ```
+
+## Credits
+
+- [linejs](https://github.com/evex-dev/linejs) by Evex Developers: linerust
+  is a Rust port of it.
+- [WingsuitEagle](https://github.com/XinBow99/WingsuitEagle), a fork of
+  linejs: the web frontend in `crates/linejs-serve/web` is its `line serve`
+  page, and the secure channel and session format follow it.
 
 ## License
 
-MIT. Based on linejs by Evex Developers; the web frontend comes from
-WingsuitEagle. See [LICENSE](LICENSE).
+MIT, as linejs. See [LICENSE](LICENSE).

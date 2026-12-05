@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use linejs::types::{ContentType, Message, MessageReactionType, OpType, Pb1_EnumC13015h6};
-use linejs::{Client, MediaKind, SendMessage, UploadMedia};
+use linerust::types::{ContentType, Message, MessageReactionType, OpType, Pb1_EnumC13015h6};
+use linerust::{Client, MediaKind, SendMessage, UploadMedia};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -86,8 +86,8 @@ impl ServiceError {
 	}
 }
 
-impl From<linejs::Error> for ServiceError {
-	fn from(e: linejs::Error) -> Self {
+impl From<linerust::Error> for ServiceError {
+	fn from(e: linerust::Error) -> Self {
 		Self::new(502, e.to_string())
 	}
 }

@@ -14,7 +14,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{Parser, Subcommand, ValueEnum};
-use linejs::{Client, Device, EncryptedFileStorage, FileState, QrLoginEvent, SecureStorageError, Storage};
+use linerust::{Client, Device, EncryptedFileStorage, FileState, QrLoginEvent, SecureStorageError, Storage};
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 use rand::RngCore;
@@ -116,7 +116,7 @@ fn new_passphrase(prompt: &str) -> Result<String, BoxError> {
 		return Ok(passphrase);
 	}
 	let first = rpassword::prompt_password(prompt)?;
-	linejs::secure_storage::check_passphrase(&first)?;
+	linerust::secure_storage::check_passphrase(&first)?;
 	if rpassword::prompt_password("Repeat it: ")? != first {
 		return Err("the passphrases do not match".into());
 	}
@@ -140,7 +140,7 @@ fn missing(path: &Path) -> BoxError {
 /// unlocked first.
 async fn login(path: &Path, device: &str) -> Result<(), BoxError> {
 	let device: Device =
-		device.parse().map_err(|e: linejs::UnknownDevice| format!("unknown device type {}", e.0))?;
+		device.parse().map_err(|e: linerust::UnknownDevice| format!("unknown device type {}", e.0))?;
 	let storage = match EncryptedFileStorage::state(path)? {
 		FileState::Plain => migrate(path).await?,
 		FileState::Encrypted => open_storage(path, passphrase("Passphrase for the session file: ")?).await?,
@@ -149,7 +149,7 @@ async fn login(path: &Path, device: &str) -> Result<(), BoxError> {
 			let path = path.to_path_buf();
 			let (storage, opened) =
 				tokio::task::spawn_blocking(move || EncryptedFileStorage::open(&path, &passphrase)).await??;
-			debug_assert_eq!(opened, linejs::Opened::Created);
+			debug_assert_eq!(opened, linerust::Opened::Created);
 			storage
 		}
 	};

@@ -11,6 +11,6 @@ repository = "https://github.com/XinBow99/WingsuitEagle-Rust"
 
 [workspace.dependencies]
 # The LINE client library: https://github.com/XinBow99/linerust
-linejs = { git = "https://github.com/XinBow99/linerust", branch = "main" }
+linerust = { git = "https://github.com/XinBow99/linerust", branch = "main" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
