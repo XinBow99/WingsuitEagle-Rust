@@ -1033,6 +1033,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "linejs"
 version = "0.1.0"
+source = "git+https://github.com/XinBow99/linerust?branch=main#96029bce4a8f6d894eda1c693093eb7103537a3d"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1045,10 +1046,8 @@ dependencies = [
  "hmac",
  "linejs-thrift",
  "linejs-types",
- "qrcode",
  "rand",
  "reqwest",
- "rpassword",
  "rsa",
  "scrypt",
  "serde",
@@ -1073,14 +1072,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "linejs-codegen"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "linejs-serve"
 version = "0.1.0"
 dependencies = [
@@ -1093,6 +1084,7 @@ dependencies = [
  "linejs",
  "linejs-chat",
  "p256",
+ "qrcode",
  "rand",
  "reqwest",
  "rpassword",
@@ -1108,6 +1100,7 @@ dependencies = [
 [[package]]
 name = "linejs-thrift"
 version = "0.1.0"
+source = "git+https://github.com/XinBow99/linerust?branch=main#96029bce4a8f6d894eda1c693093eb7103537a3d"
 dependencies = [
  "serde",
  "thiserror",
@@ -1116,10 +1109,10 @@ dependencies = [
 [[package]]
 name = "linejs-types"
 version = "0.1.0"
+source = "git+https://github.com/XinBow99/linerust?branch=main#96029bce4a8f6d894eda1c693093eb7103537a3d"
 dependencies = [
  "linejs-thrift",
  "serde",
- "serde_json",
 ]
 
 [[package]]

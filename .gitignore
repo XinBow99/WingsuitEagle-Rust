@@ -2,3 +2,4 @@
 *.json.local
 /storage.json
 /downloads
+/.cargo/config.toml

@@ -14,7 +14,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{Parser, Subcommand, ValueEnum};
-use linejs::{Client, Device, EncryptedFileStorage, FileState, SecureStorageError, Storage};
+use linejs::{Client, Device, EncryptedFileStorage, FileState, QrLoginEvent, SecureStorageError, Storage};
+use qrcode::QrCode;
+use qrcode::render::unicode::Dense1x2;
 use rand::RngCore;
 
 use crate::web::{Options, UnlockError, Unlocker, WebServer};
@@ -31,8 +33,9 @@ const PASSPHRASE_ENV: &str = "LINEJS_PROFILE_PASSPHRASE";
 struct Cli {
 	#[command(subcommand)]
 	command: Option<Command>,
-	/// The session file `qr_login` saved, encrypted with a passphrase. A
-	/// plain one from an older version is encrypted on first use.
+	/// The session file `linejs-serve login` saved, encrypted with a
+	/// passphrase. A plain one from an older version is encrypted on first
+	/// use.
 	#[arg(long, global = true, default_value = "storage.json")]
 	storage: PathBuf,
 	/// Address to listen on. Anyone who can reach it and knows the token can
@@ -64,6 +67,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+	/// Log in by QR code and save the session.
+	Login {
+		/// Device type to log in as. LINE keeps one session per type, so pick
+		/// one you do not use elsewhere (DESKTOPWIN logs out LINE for Windows).
+		#[arg(long, env = "LINE_DEVICE", default_value = "DESKTOPMAC")]
+		device: String,
+	},
 	/// Encrypt a plain session file with a passphrase.
 	Encrypt,
 	/// Protect the session file with a new passphrase.
@@ -82,6 +92,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 async fn main() {
 	let cli = Cli::parse();
 	let result = match cli.command {
+		Some(Command::Login { ref device }) => login(&cli.storage, device).await,
 		Some(Command::Encrypt) => encrypt(&cli.storage).await,
 		Some(Command::ChangePassphrase) => change_passphrase(&cli.storage).await,
 		None => serve(cli).await,
@@ -122,8 +133,52 @@ async fn open_storage(path: &Path, passphrase: String) -> Result<EncryptedFileSt
 }
 
 fn missing(path: &Path) -> BoxError {
-	format!("no session in {}: log in with `cargo run -p linejs --example qr_login` first", path.display())
-		.into()
+	format!("no session in {}: run `linejs-serve login` first", path.display()).into()
+}
+
+/// Logs in by QR code into the session file: it is created, encrypted or
+/// unlocked first.
+async fn login(path: &Path, device: &str) -> Result<(), BoxError> {
+	let device: Device =
+		device.parse().map_err(|e: linejs::UnknownDevice| format!("unknown device type {}", e.0))?;
+	let storage = match EncryptedFileStorage::state(path)? {
+		FileState::Plain => migrate(path).await?,
+		FileState::Encrypted => open_storage(path, passphrase("Passphrase for the session file: ")?).await?,
+		FileState::Missing => {
+			let passphrase = new_passphrase("Passphrase to encrypt the session file (8+ characters): ")?;
+			let path = path.to_path_buf();
+			let (storage, opened) =
+				tokio::task::spawn_blocking(move || EncryptedFileStorage::open(&path, &passphrase)).await??;
+			debug_assert_eq!(opened, linejs::Opened::Created);
+			storage
+		}
+	};
+	// The token works only with this device type; serving reads it back.
+	storage.set("device", device.as_str().into())?;
+	let client = Client::builder(device).storage(storage).build()?;
+	let saver = client.clone();
+	client.on_auth_token_update(move |token| {
+		if let Err(e) = saver.storage().set("authToken", token.into()) {
+			eprintln!("saving the new token failed: {e}");
+		}
+	});
+	let profile = client
+		.login_with_qr(|event| match event {
+			QrLoginEvent::QrCode(url) => {
+				match QrCode::new(url) {
+					Ok(code) => println!("{}", code.render::<Dense1x2>().quiet_zone(true).build()),
+					Err(e) => eprintln!("cannot draw the QR code ({e}); open the URL instead"),
+				}
+				println!("Scan with the LINE app (logging in as {}): {url}", device.as_str());
+			}
+			QrLoginEvent::PinCode(pin) => println!("Enter this PIN on your phone: {pin}"),
+		})
+		.await?;
+	println!(
+		"Logged in as {}. Start the web client with linejs-serve.",
+		profile.display_name.unwrap_or_default()
+	);
+	Ok(())
 }
 
 /// Encrypts a plain session file in place.
@@ -177,7 +232,7 @@ async fn open_service(storage: impl Storage + 'static) -> Result<Arc<ChatService
 		format!(
 			"{e}\nLINE ended this session: it allows one login per device type, so signing in as {} elsewhere \
 			 (such as the LINE app for that platform) logs this one out. Log in again with a device type you \
-			 use nowhere else, for example:\n  $env:LINE_DEVICE=\"DESKTOPMAC\"; cargo run -p linejs --example qr_login",
+			 use nowhere else, for example:\n  linejs-serve login --device DESKTOPMAC",
 			device.as_str()
 		)
 		.into()

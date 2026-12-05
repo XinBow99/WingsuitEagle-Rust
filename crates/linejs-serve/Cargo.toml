@@ -13,7 +13,7 @@ name = "linejs-serve"
 path = "src/main.rs"
 
 [dependencies]
-linejs = { path = "../linejs" }
+linejs.workspace = true
 linejs-chat = { path = "../linejs-chat" }
 serde.workspace = true
 serde_json.workspace = true
@@ -24,6 +24,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 reqwest = { version = "0.12", features = ["gzip"] }
 clap = { version = "4", features = ["derive", "env"] }
 rpassword = "7"
+qrcode = { version = "0.14", default-features = false }
 p256 = { version = "0.13", features = ["ecdh"] }
 aes-gcm = "0.10"
 hkdf = "0.12"
