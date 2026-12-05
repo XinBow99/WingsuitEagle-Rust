@@ -1,0 +1,183 @@
+# linejs-rust
+
+An unofficial LINE client library for Rust, ported from
+[linejs](https://github.com/evex-dev/linejs) (`@evex-dev/linejs`).
+
+> [!WARNING]
+> This talks to LINE's private API the way the official apps do. Using it
+> may break LINE's terms of service and can get an account restricted. Use
+> an account you can afford to lose.
+
+## Crates
+
+| Crate | What it is |
+| --- | --- |
+| [`linejs`](crates/linejs) | The client: login, requests, LEGY encryption, TalkService, polling |
+| [`linejs-types`](crates/linejs-types) | 2520 structs and 323 enums generated from linejs's Thrift schema |
+| [`linejs-thrift`](crates/linejs-thrift) | Dynamic Thrift values, binary and compact protocols |
+| `linejs-codegen` | Generates `linejs-types` from `schema/linejs-thrift.json` (not published) |
+
+## Example
+
+```rust
+use linejs::types::OpType;
+use linejs::{Client, Device, FileStorage};
+
+#[tokio::main]
+async fn main() -> linejs::Result<()> {
+    let client = Client::builder(Device::DesktopWin)
+        .storage(FileStorage::new("storage.json")?)
+        .build()?;
+    let me = client.login_with_token(&std::env::var("LINE_AUTH_TOKEN").unwrap()).await?;
+    println!("logged in as {:?}", me.display_name);
+
+    let mut poller = client.poller();
+    loop {
+        let op = poller.next().await?;
+        if op.r#type != Some(OpType::RECEIVE_MESSAGE) {
+            continue;
+        }
+        if let Some(msg) = op.message {
+            if msg.text.as_deref() == Some("ping") {
+                client.talk().reply_text(&msg, "pong").await?;
+            }
+        }
+    }
+}
+```
+
+Runnable examples:
+
+```sh
+cargo run -p linejs --example qr_login        # log in, session saved to storage.json
+cargo run -p linejs --example echo_bot        # reuses storage.json
+LINE_AUTH_TOKEN=... cargo run -p linejs --example profile
+```
+
+### QR code login
+
+```rust
+use linejs::QrLoginEvent;
+
+let profile = client
+    .login_with_qr(|event| match event {
+        QrLoginEvent::QrCode(url) => println!("scan with the LINE app: {url}"),
+        QrLoginEvent::PinCode(pin) => println!("enter on your phone: {pin}"),
+    })
+    .await?;
+```
+
+This follows linejs's `requestSQR2` (v3, the default for devices that
+support it) or `requestSQR` (`QrLoginOptions { v3: Some(false), .. }`):
+
+- The v3 flow stores a refresh token, so the session renews itself.
+- The certificate it stores (`qrCert`) skips the PIN on later logins.
+- The account's E2EE keys that the phone hands over are decrypted and
+  stored as `e2eeKeys:<keyId>` in linejs's format, then checked against
+  the server.
+
+Unlike linejs, it does not register a new E2EE key on its own when the
+phone sends none, since that changes the account's current key on the
+server. Call `client.e2ee().register_key_pair()` to do it.
+
+### E2EE (Letter Sealing)
+
+Sending needs nothing extra. By default `send_message` sends in the
+clear and, when the chat answers with an `E2EE_*` error, sends again
+encrypted, as linejs does. `SendMessage::e2ee(true)` always encrypts, and
+`reply_text` encrypts a reply to an encrypted message. Incoming messages
+are decrypted explicitly:
+
+```rust
+let Some(mut msg) = op.message else { continue };
+client.e2ee().decrypt_message(&mut msg).await?; // no-op for plain messages
+println!("{}", msg.text.unwrap_or_default());
+```
+
+This covers text and location messages in 1:1 chats, groups and rooms:
+
+- Keys are kept under linejs's storage names (`e2eeKeys:*`,
+  `e2eePublicKeys:*`, `e2eeGroupKeys:*`).
+- Each group key generation is fetched by id, and a group with no key yet
+  gets one registered.
+- Group keys that linejs created unclamped before #301 still decrypt.
+
+The account's own keys come from QR login, so a session started from a
+bare auth token cannot encrypt unless its storage already holds them.
+
+### Token login
+
+`login_with_token` accepts what linejs's `authToken` option does: a bare
+token, the v3 access and refresh JWTs on two lines, or JSON with
+`accessToken`/`refreshToken`/`expire`. With a refresh token stored, a
+`MUST_REFRESH_V3_TOKEN` error refreshes the token and retries the call.
+Register `on_auth_token_update` to persist rotated tokens.
+
+### Calling any method
+
+The typed `Talk` methods cover the common calls. Every other method in the
+schema is reachable through `Client::call` with the generated `*_args`
+struct:
+
+```rust
+use linejs::thrift::Protocol;
+use linejs::types::{getAllContactIds_args, Pb1_V7};
+
+let args = getAllContactIds_args { sync_reason: Some(Pb1_V7::INTERNAL) };
+let mids: Vec<String> = client.call("/S4", Protocol::Compact, "getAllContactIds", &args).await?;
+```
+
+Endpoint paths and protocols per service are listed in linejs's
+`scripts/services/endpoints.json`.
+
+## Status
+
+Ported from linejs:
+
+- Thrift binary (protocol 3) and compact (protocol 4), byte-for-byte equal
+  to linejs's `writeThrift` and `LINEStruct` output (tested against fixtures
+  it produced).
+- The full type schema, with linejs field names under serde, enums
+  serialized by name, and unknown enum values kept.
+- Request layer: linejs headers, `x-line-next-access` rotation, exception
+  mapping (`TalkException`, `SquareException`, `ChannelException`,
+  `LiffException`), v3 token refresh and retry.
+- LEGY encrypted gateway (AES-128-CBC, RSA-OAEP key exchange, xxhash32 MAC)
+  with linejs's `auto` rule. In `auto` mode, a 404 from the gateway
+  switches the client to the plain endpoint, as in the WingsuitEagle fork.
+- QR code login, v1 and v3 (`ForSecure`), with PIN, certificate reuse
+  and E2EE key handover.
+- Auth token formats: JWT, primary tokens, auth keys.
+- TalkService: `get_profile`, `sync`, `send_message`, `reply_text`,
+  `unsend_message`, `send_chat_checked`, `get_contact`, `get_contacts_v2`,
+  `get_all_contact_ids`, `get_chats`, `get_all_chat_mids`.
+- `sync` polling (`TalkPoller`, also as a `Stream`).
+- E2EE text and location messages, v2 (AES-256-GCM) and v1 to decrypt,
+  with group key fetch, registration and rotation (tested against
+  fixtures made from linejs's formulas).
+- `MemoryStorage`, and `FileStorage` in linejs's file format.
+
+Not ported yet: E2EE media (images, files, ...), email login, Square, LEGY
+push, OBS media, Timeline, LIFF and calls.
+
+## Development
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo fmt --all
+```
+
+The types are generated from linejs's runtime schema
+(`packages/types/thrift.ts`). To update them from a linejs checkout:
+
+```sh
+node scripts/dump-schema.mjs ../linejs/packages/types/thrift.ts > schema/linejs-thrift.json
+cargo run -p linejs-codegen
+```
+
+A test fails if `generated.rs` no longer matches the schema.
+
+## License
+
+MIT. Based on linejs by Evex Developers; see [LICENSE](LICENSE).

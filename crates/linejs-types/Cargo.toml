@@ -1,0 +1,19 @@
+[package]
+name = "linejs-types"
+description = "LINE Thrift types generated from the linejs schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["serde"]
+serde = ["dep:serde", "linejs-thrift/serde"]
+
+[dependencies]
+linejs-thrift.workspace = true
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true

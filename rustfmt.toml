@@ -1,0 +1,4 @@
+# Match linejs: tabs.
+hard_tabs = true
+max_width = 110
+use_small_heuristics = "Max"
