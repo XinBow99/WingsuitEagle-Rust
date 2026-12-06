@@ -22,6 +22,8 @@ const state = {
 	chats: new Map(),
 	active: null,
 	refs: new Set(),
+	/** Messages typed but not yet confirmed by LINE, by chat. */
+	drafts: new Map(),
 	lastDay: null,
 	lastSender: null,
 	replyTo: null,
@@ -241,6 +243,7 @@ async function lockApp() {
 	await invoke("lock_session");
 	state.active = null;
 	state.chats.clear();
+	state.drafts.clear();
 	$("chat-list").replaceChildren();
 	$("messages").replaceChildren();
 	await boot();
@@ -381,9 +384,12 @@ function renderMessages(messages) {
 	state.lastSender = null;
 	$("messages").replaceChildren();
 	for (const message of messages) appendMessage(message, false);
+	// What is still on its way stays at the bottom.
+	const drafts = state.drafts.get(state.active) ?? [];
+	for (const draft of drafts) appendMessage(draft, false);
 	const list = $("messages");
 	list.scrollTop = list.scrollHeight;
-	if (!messages.length) list.append(el("li", { class: "day" }, "還沒有訊息"));
+	if (!messages.length && !drafts.length) list.append(el("li", { class: "day" }, "還沒有訊息"));
 }
 
 function appendMessage(message, scroll = true) {
@@ -428,14 +434,26 @@ function messageItem(m, first = true) {
 		richText(bubble, m.body);
 	}
 	const time = timeFormat.format(new Date(m.at));
-	const meta = el(
-		"span",
-		{ class: "meta" },
-		el("span", { class: "read" }, readLabel(m.chatMid, m.readCount)),
-		el("span", {}, m.edited ? `${time} · 已編輯` : time),
-	);
+	const meta = el("span", { class: "meta" }, status(m), el("span", {}, m.edited ? `${time} · 已編輯` : time));
+	if (m.sending) item.classList.add("sending");
+	if (m.failed) item.classList.add("failed");
 	item.append(bubble, meta, actions(m));
 	return item;
+}
+
+/** Above the time: a small spinner while sending, retry when it failed, else the read receipt. */
+function status(m) {
+	if (m.sending) return el("progress", { class: "spinner", "aria-label": "傳送中" });
+	if (m.failed) {
+		return el(
+			"span",
+			{ class: "retry" },
+			el("span", { class: "error" }, "未送出"),
+			el("button", { type: "button", class: "link", onclick: () => retry(m) }, "重試"),
+			el("button", { type: "button", class: "link", onclick: () => discard(m) }, "刪除"),
+		);
+	}
+	return el("span", { class: "read" }, readLabel(m.chatMid, m.readCount));
 }
 
 /** "已讀" in a 1:1 chat, "已讀 3" in a group; nothing before anyone reads. */
@@ -575,28 +593,107 @@ input.addEventListener("keydown", (event) => {
 	}
 });
 
-$("composer").addEventListener("submit", async (event) => {
+// The message shows at once, marked as sending; LINE gets the messages one
+// at a time, in the order they were typed.
+$("composer").addEventListener("submit", (event) => {
 	event.preventDefault();
 	const mid = state.active;
 	const text = input.value;
 	if (!mid || !text.trim()) return;
-	const send = $("send");
-	send.disabled = true;
-	try {
-		const message = await invoke("send_text", { mid, text, replyTo: state.replyTo?.id ?? null });
-		input.value = "";
-		clearReply();
-		const chat = state.chats.get(mid);
-		if (chat) Object.assign(chat, { lastActivity: message.at, lastText: message.body });
-		if (state.active === mid) appendMessage(message);
-		renderList();
-	} catch (e) {
-		toast(e);
-	} finally {
-		send.disabled = false;
-		input.focus();
+	const reply = state.replyTo;
+	input.value = "";
+	clearReply();
+	input.focus();
+	const draft = {
+		ref: `draft-${++draftCount}`,
+		chatMid: mid,
+		mine: true,
+		sending: true,
+		senderMid: state.me?.mid,
+		sender: state.me?.name,
+		at: Date.now(),
+		body: text,
+		replyId: reply?.id ?? null,
+		replyTo: reply ? { sender: reply.mine ? "自己" : reply.sender, body: reply.body } : null,
+	};
+	const drafts = state.drafts.get(mid) ?? [];
+	state.drafts.set(mid, [...drafts, draft]);
+	if (state.active === mid) {
+		if (!state.refs.size) $("messages").replaceChildren();
+		appendMessage(draft);
 	}
+	touchChat(mid, draft.at, text);
+	queue(draft);
 });
+
+let draftCount = 0;
+/** One queue per chat: in order there, without a slow chat holding up the others. */
+const outboxes = new Map();
+
+function queue(draft) {
+	const mid = draft.chatMid;
+	const next = (outboxes.get(mid) ?? Promise.resolve()).then(() => deliver(draft));
+	outboxes.set(mid, next);
+	next.then(() => {
+		if (outboxes.get(mid) === next) outboxes.delete(mid);
+	});
+}
+
+async function deliver(draft) {
+	try {
+		const message = await invoke("send_text", { mid: draft.chatMid, text: draft.body, replyTo: draft.replyId });
+		forget(draft);
+		const node = draftNode(draft);
+		if (state.refs.has(message.ref)) {
+			// The live event already showed it.
+			node?.remove();
+		} else if (node) {
+			state.refs.add(message.ref);
+			node.replaceWith(messageItem(message));
+		} else if (state.active === draft.chatMid) {
+			appendMessage(message);
+		}
+		touchChat(draft.chatMid, message.at, message.body);
+	} catch (e) {
+		draft.sending = false;
+		draft.failed = true;
+		draftNode(draft)?.replaceWith(messageItem(draft));
+		toast(`訊息未送出：${e}`);
+	}
+}
+
+function retry(draft) {
+	// It goes to the bottom, after what was sent meanwhile.
+	draftNode(draft)?.remove();
+	state.refs.delete(draft.ref);
+	forget(draft);
+	Object.assign(draft, { sending: true, failed: false, at: Date.now() });
+	state.drafts.set(draft.chatMid, [...(state.drafts.get(draft.chatMid) ?? []), draft]);
+	if (state.active === draft.chatMid) appendMessage(draft);
+	queue(draft);
+}
+
+function discard(draft) {
+	draftNode(draft)?.remove();
+	forget(draft);
+}
+
+function forget(draft) {
+	state.refs.delete(draft.ref);
+	const left = (state.drafts.get(draft.chatMid) ?? []).filter((d) => d !== draft);
+	if (left.length) state.drafts.set(draft.chatMid, left);
+	else state.drafts.delete(draft.chatMid);
+}
+
+function draftNode(draft) {
+	return state.active === draft.chatMid ? document.querySelector(`.msg[data-ref="${draft.ref}"]`) : null;
+}
+
+function touchChat(mid, at, text) {
+	const chat = state.chats.get(mid);
+	if (chat) Object.assign(chat, { lastActivity: at, lastText: text });
+	renderList();
+}
 
 async function sendFiles(paths) {
 	const mid = state.active;

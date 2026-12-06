@@ -535,6 +535,130 @@ textarea {
 	font-weight: 600;
 }
 
+/* A message on its way: a little faded, with a spinner above the time. */
+.msg.sending .bubble {
+	opacity: 0.7;
+}
+
+.msg.failed .bubble {
+	outline: 1.5px dashed var(--danger);
+	outline-offset: 1px;
+}
+
+.meta .retry {
+	display: flex;
+	gap: 0.35rem;
+	justify-content: end;
+}
+
+.meta .retry .error {
+	min-block-size: 0;
+	font-weight: 600;
+}
+
+.meta .retry button.link {
+	font-size: inherit;
+}
+
+/* Modern Web Guidance's spinner: an indeterminate <progress>, as a ring. */
+@property --arc-start {
+	syntax: "<angle>";
+	inherits: false;
+	initial-value: 0deg;
+}
+
+@property --arc-end {
+	syntax: "<angle>";
+	inherits: false;
+	initial-value: 0deg;
+}
+
+@property --spinner-dash {
+	syntax: "*";
+	inherits: false;
+	initial-value: , spinner-dash 3s ease-in-out infinite;
+}
+
+progress.spinner:indeterminate::-webkit-progress-bar,
+progress.spinner:indeterminate::-webkit-progress-value {
+	display: none;
+	background: none;
+}
+
+progress.spinner:indeterminate {
+	--_from: calc(90deg + var(--arc-start, 0deg));
+	--_to: calc(90deg + var(--arc-end, 158deg));
+	--_duration: 1.5s;
+	--thickness: 1.5px;
+	--spinner-color: var(--muted);
+	--track-color: var(--line);
+
+	justify-self: end;
+	inline-size: 0.7rem;
+	block-size: 0.7rem;
+	margin-block-end: 0.15rem;
+	border-radius: 50%;
+	appearance: none;
+	background: conic-gradient(
+			from var(--_from),
+			var(--spinner-color) calc(var(--_to) - var(--_from)),
+			transparent 0
+		)
+		var(--track-color);
+	animation:
+		spinner-spin var(--_duration) linear infinite
+		var(--spinner-dash, );
+
+	@supports (background-clip: border-area) {
+		background-clip: border-area;
+		background-origin: border-box;
+		border: var(--thickness) solid transparent;
+	}
+
+	@supports not (background-clip: border-area) {
+		border: 0;
+		mask-image: radial-gradient(
+			farthest-side,
+			transparent calc(100% - var(--thickness)),
+			black calc(100% - var(--thickness))
+		);
+	}
+
+	@media (forced-colors: active) {
+		forced-color-adjust: none;
+		--spinner-color: CanvasText;
+		--track-color: Canvas;
+	}
+
+	/* Slower and without the dash, but still turning: it is still busy. */
+	@media (prefers-reduced-motion: reduce) {
+		--_duration: 6s;
+		--spinner-dash: ;
+		--arc-end: 158deg;
+	}
+}
+
+@keyframes spinner-spin {
+	to {
+		rotate: 1turn;
+	}
+}
+
+@keyframes spinner-dash {
+	from {
+		--arc-start: 0deg;
+		--arc-end: 3deg;
+	}
+	50% {
+		--arc-start: 100deg;
+		--arc-end: 358deg;
+	}
+	to {
+		--arc-start: 360deg;
+		--arc-end: 363deg;
+	}
+}
+
 .meta .read:empty {
 	display: none;
 }
