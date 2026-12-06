@@ -3,3 +3,4 @@
 /storage.json
 /downloads
 /.cargo/config.toml
+/crates/linejs-desktop/gen/

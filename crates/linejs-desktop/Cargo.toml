@@ -1,0 +1,34 @@
+[package]
+name = "linejs-desktop"
+description = "Desktop client for LINE, built with Tauri on linerust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "wingsuiteagle"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+linerust.workspace = true
+linejs-chat = { path = "../linejs-chat" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tokio = { version = "1", features = ["sync", "time"] }
+reqwest = { version = "0.12", features = ["gzip"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+
+[features]
+# Serve the pages built into the binary (there is no dev server).
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

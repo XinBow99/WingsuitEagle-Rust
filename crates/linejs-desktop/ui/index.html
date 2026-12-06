@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-Hant">
+	<head>
+		<meta charset="utf-8">
+		<meta name="color-scheme" content="light dark">
+		<meta name="viewport" content="width=device-width, initial-scale=1">
+		<title>WingsuitEagle</title>
+		<link rel="stylesheet" href="app.css">
+		<script type="module" src="app.js"></script>
+	</head>
+	<body>
+		<!-- Unlock: the session file's passphrase. -->
+		<main id="gate" class="gate" hidden>
+			<form id="unlock-form" class="card">
+				<img src="icon.png" alt="" class="logo" width="72" height="72">
+				<h1 id="gate-title">解鎖</h1>
+				<p id="gate-hint" class="muted"></p>
+				<label class="field">
+					<span>密碼</span>
+					<input type="password" id="pass" autocomplete="current-password" required>
+				</label>
+				<label class="field" id="confirm-row" hidden>
+					<span>再輸入一次</span>
+					<input type="password" id="pass2" autocomplete="new-password">
+				</label>
+				<p id="gate-error" class="error" role="alert"></p>
+				<button type="submit" class="primary" id="unlock-btn">解鎖</button>
+				<p class="muted small file-row">
+					工作階段檔案：<code id="gate-path"></code>
+					<button type="button" id="choose-file" class="link">改用其他檔案…</button>
+				</p>
+			</form>
+		</main>
+
+		<!-- QR code login. -->
+		<main id="login" class="gate" hidden>
+			<section class="card" aria-labelledby="login-title">
+				<h1 id="login-title">以 QR Code 登入</h1>
+				<p id="login-note" class="notice" role="status" hidden></p>
+				<label class="field">
+					<span>裝置類型</span>
+					<select id="device">
+						<option value="DESKTOPMAC">DESKTOPMAC（LINE for Mac）</option>
+						<option value="DESKTOPWIN">DESKTOPWIN（LINE for Windows）</option>
+						<option value="IOSIPAD">IOSIPAD（iPad）</option>
+						<option value="ANDROIDSECONDARY">ANDROIDSECONDARY（Android 副機）</option>
+					</select>
+				</label>
+				<p class="muted small">
+					LINE 每種裝置類型只保留一個登入：選一個你沒在別處使用的類型，否則另一邊會被登出。
+				</p>
+				<figure id="qr-box" class="qr" hidden>
+					<img id="qr" alt="登入用的 QR Code" width="240" height="240">
+					<figcaption>用手機 LINE 的 QR Code 掃描器掃描。</figcaption>
+				</figure>
+				<p id="pin-box" class="pin" hidden>在手機上輸入 PIN 碼：<strong id="pin"></strong></p>
+				<p id="login-error" class="error" role="alert"></p>
+				<div class="row">
+					<button type="button" id="login-start" class="primary">開始登入</button>
+					<button type="button" id="login-cancel" hidden>取消</button>
+					<button type="button" id="login-lock" class="quiet">鎖定</button>
+				</div>
+			</section>
+		</main>
+
+		<!-- The chats. -->
+		<div id="app" class="app" hidden>
+			<aside class="sidebar" aria-label="聊天列表">
+				<header class="side-head">
+					<span class="avatar" id="me-avatar" aria-hidden="true"></span>
+					<strong id="me-name" class="me-name"></strong>
+					<button type="button" id="settings-btn" class="icon-btn" aria-label="選單" aria-haspopup="menu"
+						aria-expanded="false" commandfor="settings-menu" command="toggle-popover">⋯</button>
+					<div id="settings-menu" class="menu" popover>
+						<div focusgroup="menu nomemory" aria-labelledby="settings-btn">
+							<button type="button" id="toggle-notify" role="menuitemcheckbox" aria-checked="true">桌面通知</button>
+							<hr>
+							<button type="button" id="lock-btn">鎖定</button>
+						</div>
+					</div>
+				</header>
+				<div class="segmented" role="group" aria-label="顯示哪些聊天" id="kinds">
+					<button type="button" data-kind="all" aria-pressed="true">全部</button>
+					<button type="button" data-kind="user" aria-pressed="false">好友</button>
+					<button type="button" data-kind="group" aria-pressed="false">群組</button>
+				</div>
+				<label class="search">
+					<span class="visually-hidden">搜尋聊天</span>
+					<input type="search" id="search" placeholder="搜尋聊天" autocomplete="off">
+				</label>
+				<ul id="chat-list" class="chat-list"></ul>
+			</aside>
+
+			<section class="chat" id="chat" aria-labelledby="chat-name">
+				<div id="empty" class="empty">
+					<img src="icon.png" alt="" width="64" height="64">
+					<p>選擇左邊的聊天</p>
+				</div>
+				<header class="chat-head" id="chat-head" hidden>
+					<span id="chat-avatar" class="avatar" aria-hidden="true"></span>
+					<h2 id="chat-name"></h2>
+					<span id="chat-kind" class="muted small"></span>
+					<button type="button" id="reload" class="icon-btn" aria-label="重新載入訊息">⟳</button>
+				</header>
+				<ol id="messages" class="messages" aria-label="訊息" hidden></ol>
+				<form id="composer" class="composer" hidden>
+					<div id="reply-bar" class="reply-bar" hidden>
+						<span>回覆 <strong id="reply-who"></strong>：<span id="reply-text"></span></span>
+						<button type="button" id="reply-cancel" class="icon-btn" aria-label="取消回覆">×</button>
+					</div>
+					<div class="compose-row">
+						<button type="button" id="attach" class="icon-btn" aria-label="傳送檔案">＋</button>
+						<label for="input" class="visually-hidden">訊息</label>
+						<textarea id="input" rows="1" placeholder="輸入訊息，Enter 傳送、Shift+Enter 換行，可直接貼上圖片"></textarea>
+						<button type="submit" class="primary" id="send">傳送</button>
+					</div>
+				</form>
+				<div id="drop" class="drop" hidden>放開以傳送檔案</div>
+			</section>
+		</div>
+
+		<!-- Shared by every message: reactions. -->
+		<div id="react-menu" class="menu react-menu" popover>
+			<div focusgroup="menu nomemory" aria-label="回應" id="react-items"></div>
+		</div>
+
+		<dialog id="viewer" class="viewer" closedby="any" aria-label="圖片">
+			<img id="viewer-img" alt="">
+			<form method="dialog" class="row">
+				<button value="save">儲存…</button>
+				<button value="close" autofocus>關閉</button>
+			</form>
+		</dialog>
+
+		<dialog id="paste" aria-labelledby="paste-title">
+			<h1 id="paste-title">傳送貼上的內容？</h1>
+			<p id="paste-to" class="muted small"></p>
+			<div id="paste-items" class="paste-items"></div>
+			<form method="dialog" class="row">
+				<button value="cancel">取消</button>
+				<button value="ok" class="primary" autofocus>傳送</button>
+			</form>
+		</dialog>
+
+		<dialog id="confirm" aria-labelledby="confirm-title">
+			<h1 id="confirm-title"></h1>
+			<p id="confirm-body"></p>
+			<form method="dialog" class="row">
+				<button value="cancel" autofocus>取消</button>
+				<button value="ok" class="primary" id="confirm-ok">確定</button>
+			</form>
+		</dialog>
+
+		<div id="toast" class="toast" role="status" aria-live="polite"></div>
+	</body>
+</html>

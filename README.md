@@ -14,11 +14,40 @@ Clients for LINE written in Rust, on the
 | Crate | What it is |
 | --- | --- |
 | [`linejs-serve`](crates/linejs-serve) | Web client: a Rust backend for the linejs web frontend |
+| [`linejs-desktop`](crates/linejs-desktop) | Desktop client (Tauri): its own page, notifications, tray |
 | [`linejs-chat`](crates/linejs-chat) | The chat model the clients share: chat list, message logs, sending, live messages |
 
 The library comes from linerust as a git dependency (see `Cargo.toml`);
 `Cargo.lock` pins its commit. `cargo update -p linerust` moves to its latest
 `main`.
+
+## Desktop client
+
+`linejs-desktop` is a Tauri app with its own page (`crates/linejs-desktop/ui`,
+plain HTML, CSS and JavaScript, no build step). The LINE session stays in
+Rust; the page reaches it through Tauri commands and events, never over the
+network.
+
+```sh
+cargo run -p linejs-desktop
+```
+
+- Unlock with the session file's passphrase (or set one on first start),
+  then log in by QR code inside the app if there is no session yet.
+- Chats split into friends and groups, search, history, text, replies,
+  reactions, unsending, files (picked, dropped on the window, or pasted
+  with Ctrl+V, such as a screenshot), pictures, videos, stickers, profile
+  photos, and read receipts ("已讀", or "已讀 N" in groups).
+- Desktop notifications for new messages; closing the window keeps the
+  app in the tray.
+- The session file is `storage.json` in the app's data folder
+  (`%APPDATA%io.github.xinbow99.wingsuiteagle` on Windows). The unlock
+  screen can switch to another file, such as the one `linejs-serve login`
+  saved; `LINEJS_STORAGE` overrides both. Do not run the web and desktop
+  clients on one file at the same time.
+
+On Linux, Tauri needs WebKitGTK and its development packages; see Tauri's
+prerequisites.
 
 ## Web client
 

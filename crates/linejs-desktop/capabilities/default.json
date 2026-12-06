@@ -1,0 +1,7 @@
+{
+	"$schema": "../gen/schemas/desktop-schema.json",
+	"identifier": "default",
+	"description": "What the app's own pages may use: events, the window, and drag and drop.",
+	"windows": ["main"],
+	"permissions": ["core:default"]
+}
