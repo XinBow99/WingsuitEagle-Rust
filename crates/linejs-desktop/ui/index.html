@@ -69,20 +69,23 @@
 				<header class="side-head">
 					<span class="avatar" id="me-avatar" aria-hidden="true"></span>
 					<strong id="me-name" class="me-name"></strong>
+					<button type="button" id="yolo-chip" class="yolo-chip" hidden
+						title="YOLO 模式開啟中：AI 可以讀所有聊天、直接傳送，不會先問你">⚡ YOLO</button>
 					<button type="button" id="settings-btn" class="icon-btn" aria-label="選單" aria-haspopup="menu"
 						aria-expanded="false" commandfor="settings-menu" command="toggle-popover">⋯</button>
 					<div id="settings-menu" class="menu" popover>
 						<div focusgroup="menu nomemory" aria-labelledby="settings-btn">
 							<button type="button" id="toggle-notify" role="menuitemcheckbox" aria-checked="true">桌面通知</button>
+							<button type="button" id="mcp-open">AI 助理存取…</button>
 							<hr>
 							<button type="button" id="lock-btn">鎖定</button>
 						</div>
 					</div>
 				</header>
-				<div class="segmented" role="group" aria-label="顯示哪些聊天" id="kinds">
-					<button type="button" data-kind="all" aria-pressed="true">全部</button>
-					<button type="button" data-kind="user" aria-pressed="false">好友</button>
-					<button type="button" data-kind="group" aria-pressed="false">群組</button>
+				<div class="filters">
+					<!-- 全部, 好友, 群組, then the user's own folders; built by app.js. -->
+					<div class="segmented" role="group" aria-label="顯示哪些聊天" id="kinds"></div>
+					<button type="button" id="add-folder" class="icon-btn" aria-label="新增資料夾" title="新增資料夾">＋</button>
 				</div>
 				<label class="search">
 					<span class="visually-hidden">搜尋聊天</span>
@@ -100,8 +103,16 @@
 					<span id="chat-avatar" class="avatar" aria-hidden="true"></span>
 					<h2 id="chat-name"></h2>
 					<span id="chat-kind" class="muted small"></span>
+					<button type="button" id="popout" class="icon-btn" aria-label="在獨立視窗開啟" title="在獨立視窗開啟">⧉</button>
 					<button type="button" id="reload" class="icon-btn" aria-label="重新載入訊息">⟳</button>
 				</header>
+				<!-- The group's newest announcement, pinned under the header. -->
+				<div id="announce" class="announce" hidden>
+					<span aria-hidden="true">📢</span>
+					<button type="button" id="announce-open" class="announce-text"></button>
+					<button type="button" id="announce-more" class="icon-btn announce-more" aria-expanded="false"
+						aria-controls="announce-pop">▾</button>
+				</div>
 				<ol id="messages" class="messages" aria-label="訊息" hidden></ol>
 				<form id="composer" class="composer" hidden>
 					<div id="reply-bar" class="reply-bar" hidden>
@@ -111,7 +122,8 @@
 					<div class="compose-row">
 						<button type="button" id="attach" class="icon-btn" aria-label="傳送檔案">＋</button>
 						<label for="input" class="visually-hidden">訊息</label>
-						<textarea id="input" rows="1" placeholder="輸入訊息，Enter 傳送、Shift+Enter 換行，可直接貼上圖片"></textarea>
+						<textarea id="input" rows="1" placeholder="輸入訊息，Enter 傳送、Shift+Enter 換行，可直接貼上圖片"
+							aria-autocomplete="list" aria-controls="mention-list"></textarea>
 						<button type="submit" class="primary" id="send">傳送</button>
 					</div>
 				</form>
@@ -123,6 +135,46 @@
 		<div id="react-menu" class="menu react-menu" popover>
 			<div focusgroup="menu nomemory" aria-label="回應" id="react-items"></div>
 		</div>
+
+		<!-- Shared by our own messages in groups: who has read them. -->
+		<div id="readers" class="menu readers" popover>
+			<h3 id="readers-title" class="readers-title"></h3>
+			<ul id="readers-list" class="readers-list" aria-labelledby="readers-title" tabindex="-1"></ul>
+		</div>
+
+		<!-- Typing @ in a group: whom to mention. -->
+		<div id="mention-pop" class="menu mention-pop" popover="manual">
+			<ul id="mention-list" role="listbox" aria-label="提及成員"></ul>
+		</div>
+
+		<!-- Every announcement of the open group. -->
+		<div id="announce-pop" class="menu announce-pop" popover>
+			<h3 id="announce-title" class="readers-title">公告</h3>
+			<ul id="announce-list" class="announce-list" aria-labelledby="announce-title"></ul>
+		</div>
+
+		<dialog id="folder-dialog" aria-labelledby="folder-title">
+			<form id="folder-form" method="dialog">
+				<h1 id="folder-title">新增資料夾</h1>
+				<label class="field">
+					<span>名稱</span>
+					<input id="folder-name" required maxlength="20" autocomplete="off" autofocus>
+				</label>
+				<fieldset class="folder-chats">
+					<legend>包含的聊天</legend>
+					<label class="search folder-search">
+						<span class="visually-hidden">搜尋聊天</span>
+						<input type="search" id="folder-search" placeholder="搜尋聊天" autocomplete="off">
+					</label>
+					<div id="folder-chats" class="folder-chat-list"></div>
+				</fieldset>
+				<div class="row">
+					<button type="button" id="folder-delete" class="quiet danger">刪除資料夾</button>
+					<button value="cancel" formnovalidate>取消</button>
+					<button value="save" class="primary">儲存</button>
+				</div>
+			</form>
+		</dialog>
 
 		<dialog id="viewer" class="viewer" closedby="any" aria-label="圖片">
 			<img id="viewer-img" alt="">
@@ -148,6 +200,120 @@
 			<form method="dialog" class="row">
 				<button value="cancel" autofocus>取消</button>
 				<button value="ok" class="primary" id="confirm-ok">確定</button>
+			</form>
+		</dialog>
+
+		<!-- What an AI assistant may do, over MCP. Changes apply at once. -->
+		<dialog id="mcp-dialog" class="mcp-dialog" aria-labelledby="mcp-title" closedby="any">
+			<form method="dialog">
+				<h1 id="mcp-title">AI 助理存取（MCP）</h1>
+				<p class="muted small">讓 Claude Code 等 AI 助理讀取你開放的聊天；要傳送訊息或圖片時，每一次都會先在這裡問你。只開放給這台電腦（127.0.0.1）。</p>
+				<label class="switch-row">
+					<span>允許 AI 助理存取</span>
+					<input type="checkbox" switch id="mcp-enabled">
+				</label>
+				<p id="mcp-state" class="small mcp-state" role="status"></p>
+				<label class="switch-row yolo-row">
+					<span class="yolo-label">⚡ YOLO 模式：全部交給 AI
+						<span class="small muted">所有聊天、所有權限，傳送不再詢問</span></span>
+					<input type="checkbox" switch id="mcp-yolo">
+				</label>
+
+				<section class="mcp-section" aria-labelledby="mcp-connect-title">
+					<h2 id="mcp-connect-title">連線</h2>
+					<p class="small muted">在終端機執行複製的指令，就能把 WingsuitEagle 加進 Claude Code。指令裡有 token，請勿分享。</p>
+					<code id="mcp-url" class="mcp-url"></code>
+					<div class="row start">
+						<button type="button" id="mcp-copy-command">複製 claude mcp add 指令</button>
+						<button type="button" id="mcp-copy-token" class="quiet">只複製 token</button>
+						<button type="button" id="mcp-regen" class="quiet danger">重新產生 token</button>
+					</div>
+					<span id="mcp-copied" class="small muted" role="status"></span>
+				</section>
+
+				<p id="mcp-yolo-note" class="small yolo-note" hidden>YOLO 模式開啟中：下面的範圍和權限暫時不適用，關掉 YOLO 就恢復。</p>
+				<fieldset class="mcp-section" id="mcp-scope-box">
+					<legend>開放哪些聊天</legend>
+					<label class="check"><input type="radio" name="mcp-scope" value="folders"> 只有勾選的資料夾</label>
+					<div id="mcp-folders" class="mcp-folders"></div>
+					<label class="check"><input type="radio" name="mcp-scope" value="all"> 全部聊天</label>
+				</fieldset>
+
+				<fieldset class="mcp-section" id="mcp-perms-box">
+					<legend>權限</legend>
+					<label class="check"><input type="checkbox" data-perm="listChats"> 聊天列表 <span class="muted small">名稱、未讀數</span></label>
+					<label class="check"><input type="checkbox" data-perm="readMessages"> 讀取訊息</label>
+					<label class="check"><input type="checkbox" data-perm="search"> 搜尋訊息</label>
+					<label class="check"><input type="checkbox" data-perm="groupInfo"> 群組資訊 <span class="muted small">成員、公告</span></label>
+					<label class="check"><input type="checkbox" data-perm="sendText"> 傳送文字 <span class="muted small">每次都要你同意</span></label>
+					<label class="check"><input type="checkbox" data-perm="sendImage"> 傳送圖片 <span class="muted small">每次都要你同意</span></label>
+					<label class="check"><input type="checkbox" data-perm="react"> 回應訊息 <span class="muted small">👍❤️ 等，不會先問</span></label>
+				</fieldset>
+
+				<section class="mcp-section" id="mcp-trusted-box" aria-labelledby="mcp-trusted-title" hidden>
+					<h2 id="mcp-trusted-title">免確認中的聊天</h2>
+					<p class="small muted">這些聊天在時間到之前，AI 傳送不會先問你。</p>
+					<ul id="mcp-trusted" class="mcp-trusted"></ul>
+					<div class="row start">
+						<button type="button" id="mcp-revoke-all" class="quiet danger">全部恢復詢問</button>
+					</div>
+				</section>
+
+				<fieldset class="mcp-section">
+					<legend>圖片</legend>
+					<label class="check"><input type="checkbox" id="mcp-image-data"> 允許 AI 直接提供圖片資料</label>
+					<div class="mcp-folder-pick">
+						<span class="small">分享資料夾：<span id="mcp-image-folder" class="muted"></span></span>
+						<div class="row start">
+							<button type="button" id="mcp-choose-folder">選擇…</button>
+							<button type="button" id="mcp-clear-folder" class="quiet">不使用</button>
+						</div>
+					</div>
+					<label class="check"><input type="checkbox" id="mcp-strip"> 傳送前移除照片裡的位置資訊（GPS）</label>
+				</fieldset>
+
+				<details class="mcp-section mcp-log-box">
+					<summary>活動紀錄</summary>
+					<ol id="mcp-log" class="mcp-log"></ol>
+				</details>
+
+				<div class="row">
+					<button value="close" class="primary">完成</button>
+				</div>
+			</form>
+		</dialog>
+
+		<!-- An AI assistant wants to send something: nothing goes out until 傳送. -->
+		<dialog id="mcp-confirm" class="mcp-confirm" aria-labelledby="mcp-confirm-title">
+			<form method="dialog">
+				<h1 id="mcp-confirm-title"></h1>
+				<p id="mcp-confirm-to" class="muted small"></p>
+				<p id="mcp-confirm-reply" class="mcp-confirm-reply small" hidden></p>
+				<div id="mcp-confirm-images" class="paste-items" hidden></div>
+				<label class="field" id="mcp-confirm-field">
+					<span id="mcp-confirm-label">訊息內容（可以修改）</span>
+					<textarea id="mcp-confirm-text" rows="5" maxlength="10000"></textarea>
+				</label>
+				<p id="mcp-confirm-note" class="small muted"></p>
+				<label class="field small">
+					<span id="mcp-countdown-label"></span>
+					<progress id="mcp-countdown" max="60" value="60"></progress>
+				</label>
+				<label class="mcp-trust small">
+					<span>免確認時間</span>
+					<select id="mcp-trust-minutes">
+						<option value="5">5 分鐘</option>
+						<option value="15">15 分鐘</option>
+						<option value="30">30 分鐘</option>
+						<option value="60">1 小時</option>
+					</select>
+					<span>（期間內 AI 傳到這個聊天不再詢問）</span>
+				</label>
+				<div class="row">
+					<button value="reject" autofocus>拒絕</button>
+					<button value="trust" id="mcp-trust">傳送並免確認</button>
+					<button value="approve" class="primary" id="mcp-approve">傳送</button>
+				</div>
 			</form>
 		</dialog>
 

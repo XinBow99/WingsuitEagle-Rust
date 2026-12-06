@@ -260,26 +260,85 @@ textarea {
 	background: hsl(var(--hue, 230) 55% 50%);
 }
 
+.filters {
+	display: flex;
+	align-items: center;
+	gap: 0.3rem;
+	margin: 0 0.5rem 0.6rem 0.8rem;
+}
+
+.filters .icon-btn {
+	flex: none;
+	inline-size: 1.9rem;
+	block-size: 1.9rem;
+	font-size: 1rem;
+}
+
+/* One row that scrolls sideways once the folders no longer fit; the
+   edges fade where there is more (Modern Web Guidance's scroll hints). */
+@property --fade-start {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
+}
+
+@property --fade-end {
+	syntax: "<length>";
+	inherits: false;
+	initial-value: 0px;
+}
+
 .segmented {
-	display: grid;
-	grid-template-columns: repeat(3, 1fr);
+	flex: 1;
+	min-inline-size: 0;
+	display: flex;
 	gap: 0.2rem;
-	margin: 0 0.8rem 0.6rem;
 	padding: 0.2rem;
 	background: var(--surface-2);
 	border-radius: 10px;
+	overflow-x: auto;
+	scrollbar-width: none;
+	scroll-padding-inline: 1.5rem;
+	--fade-size: 1.5rem;
+	mask:
+		linear-gradient(black, black) no-clip subtract,
+		linear-gradient(to right, black, transparent) 0 0 / var(--fade-start) 100% no-repeat no-clip,
+		linear-gradient(to right, transparent, black) 100% 0 / var(--fade-end) 100% no-repeat no-clip;
+	animation: reveal-fade-start linear both, hide-fade-end linear both;
+	animation-timeline: scroll(self inline);
+	animation-range: 0 var(--fade-size), calc(100% - var(--fade-size)) 100%;
+}
+
+@keyframes reveal-fade-start {
+	to {
+		--fade-start: var(--fade-size);
+	}
+}
+
+@keyframes hide-fade-end {
+	from {
+		--fade-end: var(--fade-size);
+	}
 }
 
 .segmented button {
+	flex: 1 0 auto;
 	border: 0;
 	background: none;
 	border-radius: 8px;
-	padding: 0.3rem 0.4rem;
+	padding: 0.3rem 0.55rem;
 	font-size: 0.85rem;
 	display: flex;
 	justify-content: center;
 	align-items: center;
 	gap: 0.3rem;
+	white-space: nowrap;
+}
+
+.segmented .label {
+	max-inline-size: 8rem;
+	overflow: hidden;
+	text-overflow: ellipsis;
 }
 
 .segmented button[aria-pressed="true"] {
@@ -381,6 +440,22 @@ textarea {
 	font-size: 0.75rem;
 }
 
+.chat-list .badges {
+	display: flex;
+	gap: 0.25rem;
+	justify-self: end;
+}
+
+.mention-badge {
+	background: light-dark(#d9480f, #ffa94d);
+	color: light-dark(#fff, #2b1300);
+}
+
+.list-empty button.link {
+	display: block;
+	margin: 0.4rem auto 0;
+}
+
 .badge {
 	justify-self: end;
 	background: var(--brand);
@@ -429,6 +504,41 @@ textarea {
 
 .chat-head .icon-btn {
 	margin-inline-start: auto;
+}
+
+/* The newest announcement, pinned under the header. */
+.announce {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	padding: 0.25rem 0.6rem 0.25rem 1rem;
+	background: light-dark(#fff9db, #2b2712);
+	border-block-end: 1px solid var(--line);
+	font-size: 0.9rem;
+}
+
+.announce-text {
+	flex: 1;
+	min-inline-size: 0;
+	border: 0;
+	background: none;
+	padding: 0.3rem 0;
+	text-align: start;
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+.announce-text:hover {
+	background: none;
+	text-decoration: underline;
+}
+
+.announce .announce-more {
+	inline-size: auto;
+	min-inline-size: 2rem;
+	padding-inline: 0.4rem;
+	font-size: 0.85rem;
 }
 
 .messages {
@@ -522,6 +632,76 @@ textarea {
 	padding: 0;
 }
 
+/* A message taken back: grey, in its place. */
+.msg .bubble.unsent {
+	background: none;
+	color: var(--muted);
+	border: 1px dashed var(--line);
+	font-size: 0.9rem;
+}
+
+.mention {
+	color: var(--brand);
+	font-weight: 600;
+}
+
+.msg.mine .mention {
+	color: inherit;
+	text-decoration: underline;
+}
+
+/* Mentions of us stand out. */
+.mention.me {
+	background: light-dark(#fff3bf, #5c4b00);
+	color: light-dark(#5c3d00, #ffe066);
+	border-radius: 4px;
+	padding-inline: 0.15em;
+}
+
+/* Reaction chips under the bubble; ours is pressed. */
+.reactions {
+	grid-column: 2;
+	order: 3;
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.25rem;
+	margin-block-start: 0.2rem;
+}
+
+.msg.mine .reactions {
+	justify-self: end;
+}
+
+.msg.theirs .reactions {
+	justify-self: start;
+}
+
+.chip {
+	border: 1px solid var(--line);
+	background: var(--surface);
+	border-radius: 999px;
+	padding: 0 0.5rem;
+	font-size: 0.8rem;
+	line-height: 1.6;
+}
+
+.chip[aria-pressed="true"] {
+	border: 1.5px solid var(--brand);
+	background: light-dark(#e3e8fb, #2b3256);
+	font-weight: 600;
+}
+
+/* A message jumped to from an announcement. */
+.msg.flash .bubble {
+	animation: flash 1.6s ease-out;
+}
+
+@keyframes flash {
+	from {
+		box-shadow: 0 0 0 4px var(--brand);
+	}
+}
+
 .meta {
 	display: grid;
 	font-size: 0.7rem;
@@ -533,6 +713,21 @@ textarea {
 .meta .read {
 	color: var(--brand);
 	font-weight: 600;
+}
+
+/* In a group the count is a button that lists who has read it. */
+.meta button.read {
+	border: 0;
+	border-radius: 4px;
+	background: none;
+	padding: 0;
+	font-size: inherit;
+	justify-self: end;
+}
+
+.meta button.read:hover {
+	background: none;
+	text-decoration: underline;
 }
 
 /* A message on its way: a little faded, with a spinner above the time. */
@@ -711,8 +906,23 @@ video.photo {
 
 .file-btn {
 	display: flex;
-	gap: 0.4rem;
+	gap: 0.5rem;
 	align-items: center;
+	max-inline-size: 22rem;
+	text-align: start;
+}
+
+.file-btn .file-name {
+	min-inline-size: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.file-btn .file-size {
+	flex: none;
+	font-size: 0.8rem;
+	opacity: 0.75;
 }
 
 /* Message actions, shown on hover or focus. */
@@ -862,6 +1072,121 @@ video.photo {
 	position-area: block-start;
 }
 
+.readers {
+	min-inline-size: 12rem;
+	max-inline-size: 18rem;
+}
+
+.readers-title {
+	margin: 0.2rem 0.5rem 0.35rem;
+	font-size: 0.8rem;
+	font-weight: 600;
+	color: var(--muted);
+}
+
+.readers-list {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	max-block-size: min(18rem, 50vh);
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	border-radius: 8px;
+}
+
+.readers-list li {
+	display: flex;
+	align-items: center;
+	gap: 0.55rem;
+	padding: 0.3rem 0.5rem;
+	font-size: 0.9rem;
+}
+
+.readers-list .name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.announce-pop {
+	inline-size: min(22rem, 90vw);
+}
+
+.announce-list {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	max-block-size: min(24rem, 60vh);
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
+
+.announce-list li {
+	display: grid;
+	gap: 0.15rem;
+	padding: 0.45rem 0.5rem;
+}
+
+.announce-list li + li {
+	border-block-start: 1px solid var(--line);
+}
+
+.announce-list p {
+	margin: 0;
+}
+
+.announce-list .text {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	display: -webkit-box;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 4;
+	overflow: hidden;
+}
+
+.announce-list .row button {
+	padding: 0.2rem 0.55rem;
+	font-size: 0.85rem;
+}
+
+button.danger {
+	color: var(--danger);
+}
+
+/* Members to mention, above the composer. */
+.mention-pop {
+	position-area: block-start span-inline-end;
+	min-inline-size: 14rem;
+	max-block-size: 16rem;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
+
+#mention-list {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+}
+
+#mention-list li {
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	padding: 0.3rem 0.5rem;
+	border-radius: 8px;
+	cursor: pointer;
+}
+
+#mention-list li:hover {
+	background: var(--surface-2);
+}
+
+#mention-list li[aria-selected="true"] {
+	background: var(--surface-2);
+	outline: 2px solid var(--focus);
+	outline-offset: -2px;
+}
+
 .react-menu [focusgroup] {
 	display: flex;
 	min-inline-size: 0;
@@ -936,6 +1261,60 @@ dialog::backdrop {
 	justify-self: center;
 }
 
+/* Folder editor */
+.folder-chats {
+	border: 0;
+	padding: 0;
+	margin: 0.8rem 0 1rem;
+	min-inline-size: 0;
+}
+
+.folder-chats legend {
+	font-size: 0.9rem;
+	padding: 0;
+	margin-block-end: 0.3rem;
+}
+
+.folder-search {
+	display: block;
+	padding: 0 0 0.4rem;
+}
+
+.folder-chat-list {
+	max-block-size: 40dvh;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
+
+.folder-chat {
+	display: flex;
+	align-items: center;
+	gap: 0.6rem;
+	padding: 0.3rem 0.3rem;
+	border-radius: 8px;
+	cursor: pointer;
+}
+
+.folder-chat:hover {
+	background: var(--surface-2);
+}
+
+.folder-chat .name {
+	flex: 1;
+	min-inline-size: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+#folder-dialog {
+	inline-size: min(26rem, 92vw);
+}
+
+#folder-delete {
+	margin-inline-end: auto;
+}
+
 /* Pasted content */
 .paste-items {
 	display: grid;
@@ -984,4 +1363,274 @@ dialog::backdrop {
 	.app {
 		grid-template-columns: 13rem 1fr;
 	}
+}
+
+/* ---- AI assistant (MCP) ---- */
+
+.row.start {
+	justify-content: flex-start;
+}
+
+.mcp-dialog {
+	max-inline-size: min(34rem, 94vw);
+	max-block-size: 90dvh;
+	overflow-y: auto;
+}
+
+.mcp-dialog form {
+	display: grid;
+	gap: 0.7rem;
+}
+
+.mcp-dialog p {
+	margin: 0;
+}
+
+.switch-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
+	padding: 0.6rem 0.8rem;
+	border-radius: 12px;
+	background: var(--surface-2);
+	font-weight: 600;
+}
+
+input[type="checkbox"][switch] {
+	margin: 0;
+	inline-size: 1.15rem;
+	block-size: 1.15rem;
+	cursor: pointer;
+}
+
+input[type="checkbox"]:focus-visible,
+input[type="radio"]:focus-visible {
+	outline: 3px solid var(--focus);
+	outline-offset: 3px;
+}
+
+.mcp-state:empty {
+	display: none;
+}
+
+.mcp-state.bad {
+	color: var(--danger);
+}
+
+.mcp-section {
+	display: grid;
+	gap: 0.4rem;
+	margin: 0;
+	padding: 0.7rem 0.8rem;
+	border: 1px solid var(--line);
+	border-radius: 12px;
+	min-inline-size: 0;
+}
+
+.mcp-section h2,
+.mcp-section legend,
+.mcp-section summary {
+	font-size: 0.95rem;
+	font-weight: 600;
+	margin: 0;
+	padding-inline: 0.2rem;
+}
+
+.mcp-section summary {
+	cursor: pointer;
+}
+
+.mcp-dialog:has(#mcp-enabled:not(:checked)) .mcp-section:not(.mcp-log-box) {
+	opacity: 0.6;
+}
+
+.check {
+	display: flex;
+	align-items: baseline;
+	gap: 0.45rem;
+	font-size: 0.9rem;
+	cursor: pointer;
+}
+
+.check input {
+	flex: none;
+	margin: 0;
+	translate: 0 0.12em;
+}
+
+.mcp-url {
+	display: block;
+	padding: 0.4rem 0.6rem;
+	border-radius: 8px;
+	background: var(--surface-2);
+	font-size: 0.85rem;
+	overflow-wrap: anywhere;
+	user-select: all;
+}
+
+.mcp-folders {
+	display: grid;
+	gap: 0.3rem;
+	padding-inline-start: 1.6rem;
+}
+
+.mcp-folders:has(input:disabled) {
+	opacity: 0.55;
+}
+
+.mcp-folder-pick {
+	display: grid;
+	gap: 0.3rem;
+}
+
+#mcp-image-folder {
+	overflow-wrap: anywhere;
+}
+
+.mcp-log {
+	display: grid;
+	gap: 0.35rem;
+	margin: 0.4rem 0 0;
+	padding: 0;
+	list-style: none;
+	max-block-size: 30dvh;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+	font-size: 0.82rem;
+}
+
+.mcp-log li {
+	display: grid;
+	gap: 0.1rem;
+	padding: 0.35rem 0.5rem;
+	border-radius: 8px;
+	background: var(--surface-2);
+}
+
+.mcp-log .outcome-denied,
+.mcp-log .outcome-refused,
+.mcp-log .outcome-error {
+	color: var(--danger);
+}
+
+.mcp-confirm {
+	max-inline-size: min(30rem, 94vw);
+}
+
+.mcp-confirm form {
+	display: grid;
+	gap: 0.6rem;
+}
+
+.mcp-confirm p {
+	margin: 0;
+}
+
+.mcp-confirm textarea {
+	resize: vertical;
+	min-block-size: 5rem;
+}
+
+.mcp-confirm-reply {
+	border-inline-start: 3px solid var(--brand);
+	padding-inline-start: 0.6rem;
+	color: var(--muted);
+	overflow-wrap: anywhere;
+}
+
+#mcp-countdown {
+	inline-size: 100%;
+	block-size: 0.4rem;
+}
+
+.paste-items figure {
+	display: grid;
+	gap: 0.25rem;
+	justify-items: center;
+	margin: 0;
+}
+
+/* ---- chat windows ---- */
+
+.solo .app {
+	grid-template-columns: 1fr;
+}
+
+.solo .sidebar,
+.solo #popout {
+	display: none;
+}
+
+.chat-list .windowed {
+	color: var(--muted);
+	font-weight: 400;
+}
+
+.mcp-trust {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.35rem;
+	color: var(--muted);
+}
+
+.mcp-trust select {
+	font: inherit;
+	color: var(--text);
+	background: var(--surface-2);
+	border: 1px solid var(--line);
+	border-radius: 8px;
+	padding: 0.15rem 0.4rem;
+}
+
+.mcp-trusted {
+	display: grid;
+	gap: 0.3rem;
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	font-size: 0.9rem;
+}
+
+.mcp-trusted li {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 0.5rem;
+}
+
+/* ---- YOLO ---- */
+
+.yolo-row {
+	background: light-dark(#fff4d6, #3a2f12);
+}
+
+.yolo-label {
+	display: grid;
+	gap: 0.15rem;
+}
+
+.yolo-label .small {
+	font-weight: 400;
+}
+
+.yolo-note {
+	margin: 0;
+	color: light-dark(#8a5a00, #ffd27a);
+}
+
+fieldset:disabled {
+	opacity: 0.5;
+}
+
+.yolo-chip {
+	flex: none;
+	padding: 0.15rem 0.55rem;
+	border-radius: 999px;
+	border: 1px solid light-dark(#e0a800, #b8860b);
+	background: light-dark(#fff4d6, #3a2f12);
+	color: light-dark(#8a5a00, #ffd27a);
+	font-size: 0.8rem;
+	font-weight: 700;
 }

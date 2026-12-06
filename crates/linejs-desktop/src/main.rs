@@ -10,19 +10,21 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod mcp;
 mod media;
+mod scrub;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use linejs_chat::{ChatService, Event, Incoming};
+use linejs_chat::{Announcement, ChatService, Entry, Event, Incoming, Member, Mention};
 use linerust::{Client, Device, EncryptedFileStorage, FileState, Opened, QrLoginEvent, Storage};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tauri::async_runtime::JoinHandle;
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
@@ -38,6 +40,9 @@ const MAX_UPLOAD: u64 = 50 * 1024 * 1024;
 /// Longest text message, in characters.
 const MAX_TEXT: usize = 10_000;
 const TRAY_ID: &str = "main";
+/// The main window; chats popped out get `chat-<mid>`.
+const MAIN: &str = "main";
+const CHAT_WINDOW: &str = "chat-";
 const APP_NAME: &str = "WingsuitEagle";
 
 type CmdResult<T> = Result<T, String>;
@@ -62,7 +67,8 @@ pub struct AppState {
 	cancel_login: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 	/// The chat on screen: no notifications for it while the window has
 	/// focus.
-	viewing: Mutex<Option<String>>,
+	/// Which chat each window shows, by window label.
+	viewing: Mutex<HashMap<String, String>>,
 	notify: AtomicBool,
 	told_about_tray: AtomicBool,
 	media: MediaCache,
@@ -244,6 +250,8 @@ async fn start(app: &AppHandle, client: Client) {
 				|event| match event {
 					Event::Message(incoming) => on_message(&handle, *incoming),
 					Event::Read { chat_mid } => on_read(&handle, &chat_mid),
+					Event::Reaction(entry) => on_reaction(&handle, &entry),
+					Event::Unsent(entry) => on_unsent(&handle, &entry),
 				},
 				move |error| {
 					let _ = on_error.emit("notice", error);
@@ -271,19 +279,78 @@ fn on_message(app: &AppHandle, incoming: Incoming) {
 	if entry.mine || !state.notify.load(Ordering::Relaxed) {
 		return;
 	}
-	let focused = app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
-	if focused && lock(&state.viewing).as_deref() == Some(entry.chat_mid.as_str()) {
+	// No notification for a chat on screen in the window being used.
+	let showing: Vec<String> = lock(&state.viewing)
+		.iter()
+		.filter(|(_, mid)| **mid == entry.chat_mid)
+		.map(|(label, _)| label.clone())
+		.collect();
+	if showing
+		.iter()
+		.any(|label| app.get_webview_window(label).and_then(|w| w.is_focused().ok()).unwrap_or(false))
+	{
 		return;
 	}
+	let text = local_label(&entry.body);
 	let body = if conversation.kind == linejs_chat::Kind::Group {
-		format!("{}：{}", entry.sender, entry.body)
+		format!("{}：{text}", entry.sender)
 	} else {
-		entry.body.clone()
+		text
 	};
 	let body: String = body.chars().take(200).collect();
 	if let Err(e) = app.notification().builder().title(&conversation.name).body(body).show() {
 		eprintln!("notification failed: {e}");
 	}
+}
+
+/// The library's labels for what is not text, in Chinese: `[File: a.pdf]`
+/// becomes `[檔案] a.pdf`. Anything else stays as it is.
+fn local_label(text: &str) -> String {
+	const LABELS: [(&str, &str); 14] = [
+		("Image", "圖片"),
+		("Video", "影片"),
+		("Audio", "語音訊息"),
+		("Sticker", "貼圖"),
+		("File", "檔案"),
+		("Location", "位置資訊"),
+		("Contact", "聯絡資訊"),
+		("Call", "通話"),
+		("Gift", "禮物"),
+		("Post", "貼文"),
+		("Rich message", "圖文訊息"),
+		("Flex message", "互動訊息"),
+		("Link", "連結"),
+		("Encrypted message", "加密訊息（無法解密）"),
+	];
+	if text == linejs_chat::UNSENT {
+		return "訊息已收回".into();
+	}
+	let Some((head, rest)) = text.strip_prefix('[').and_then(|t| t.split_once(']')) else {
+		return text.into();
+	};
+	let (label, detail) = head.split_once(": ").map_or((head, None), |(l, d)| (l, Some(d)));
+	let Some((_, chinese)) = LABELS.iter().find(|(english, _)| *english == label) else { return text.into() };
+	let extra: Vec<&str> =
+		detail.into_iter().chain(rest.strip_prefix(' ')).filter(|s| !s.is_empty()).collect();
+	if extra.is_empty() { format!("[{chinese}]") } else { format!("[{chinese}] {}", extra.join(" ")) }
+}
+
+/// Tells the page a message's reactions changed.
+fn on_reaction(app: &AppHandle, entry: &Entry) {
+	let Ok(service) = app.state::<AppState>().service() else { return };
+	let reactions = service.reactions_dto(entry);
+	let _ = app.emit(
+		"reactions",
+		json!({ "chatMid": entry.chat_mid, "ref": entry.reference, "reactions": reactions }),
+	);
+}
+
+/// Tells the page a message was taken back.
+fn on_unsent(app: &AppHandle, entry: &Entry) {
+	let Ok(service) = app.state::<AppState>().service() else { return };
+	let conversation = service.conversation(&entry.chat_mid).map(|c| linejs_chat::conversation_dto(&c));
+	let _ =
+		app.emit("unsent", json!({ "message": service.message_dto(entry), "conversation": conversation }));
 }
 
 /// Tells the page the new read counts of our messages in a chat.
@@ -355,6 +422,9 @@ fn cancel_login(state: State<'_, AppState>) {
 #[tauri::command]
 fn lock_session(app: AppHandle, state: State<'_, AppState>) {
 	state.close();
+	close_chat_windows(&app);
+	// Sends without asking end with the session.
+	app.state::<mcp::Mcp>().clear_trust();
 	if let Some(tray) = app.tray_by_id(TRAY_ID) {
 		let _ = tray.set_tooltip(Some(APP_NAME));
 	}
@@ -370,19 +440,25 @@ fn chats(state: State<'_, AppState>) -> CmdResult<Value> {
 	Ok(json!({ "me": me, "conversations": conversations }))
 }
 
+/// Fetches a chat's recent messages and read receipts from LINE, the first
+/// time or on `refresh`.
+async fn load_history(state: &AppState, service: &ChatService, mid: &str, refresh: bool) -> CmdResult<()> {
+	if refresh || !lock(&state.loaded).contains(mid) {
+		service.history(mid, HISTORY).await.map_err(|e| e.to_string())?;
+		// Read receipts are a nicety: the chat opens without them.
+		if let Err(e) = service.load_reads(mid).await {
+			eprintln!("read receipts for {mid}: {e}");
+		}
+		lock(&state.loaded).insert(mid.to_string());
+	}
+	Ok(())
+}
+
 /// A chat's messages, fetched from LINE the first time or on `refresh`.
 #[tauri::command]
 async fn open_chat(state: State<'_, AppState>, mid: String, refresh: bool) -> CmdResult<Value> {
 	let service = state.service()?;
-	let fetch = refresh || !lock(&state.loaded).contains(&mid);
-	if fetch {
-		service.history(&mid, HISTORY).await.map_err(|e| e.to_string())?;
-		// Read receipts are a nicety: the chat opens without them.
-		if let Err(e) = service.load_reads(&mid).await {
-			eprintln!("read receipts for {mid}: {e}");
-		}
-		lock(&state.loaded).insert(mid.clone());
-	}
+	load_history(&state, &service, &mid, refresh).await?;
 	let conversation = match service.conversation(&mid) {
 		Some(c) => c,
 		None => service.conversation_for(&mid).await,
@@ -393,8 +469,77 @@ async fn open_chat(state: State<'_, AppState>, mid: String, refresh: bool) -> Cm
 
 /// Which chat is on screen, if any.
 #[tauri::command]
-fn set_viewing(state: State<'_, AppState>, mid: Option<String>) {
-	*lock(&state.viewing) = mid;
+fn set_viewing(window: tauri::Window, state: State<'_, AppState>, mid: Option<String>) {
+	let mut viewing = lock(&state.viewing);
+	match mid {
+		Some(mid) => viewing.insert(window.label().to_string(), mid),
+		None => viewing.remove(window.label()),
+	};
+}
+
+/// The chat a popped-out window shows; `None` in the main window.
+#[tauri::command]
+fn window_chat(window: tauri::Window) -> Option<String> {
+	window.label().strip_prefix(CHAT_WINDOW).map(str::to_string)
+}
+
+/// The chats open in windows of their own.
+fn chat_windows(app: &AppHandle) -> Vec<String> {
+	app.webview_windows()
+		.keys()
+		.filter_map(|label| label.strip_prefix(CHAT_WINDOW).map(str::to_string))
+		.collect()
+}
+
+#[tauri::command]
+fn open_chat_windows(app: AppHandle) -> Vec<String> {
+	chat_windows(&app)
+}
+
+/// Opens a chat in a window of its own, like LINE, or brings its window
+/// forward if it has one.
+#[tauri::command]
+fn open_chat_window(app: AppHandle, state: State<'_, AppState>, mid: String) -> CmdResult<()> {
+	if mid.is_empty() || mid.len() > 64 || !mid.chars().all(|c| c.is_ascii_alphanumeric()) {
+		return Err("不認得的聊天。".into());
+	}
+	let label = format!("{CHAT_WINDOW}{mid}");
+	if let Some(window) = app.get_webview_window(&label) {
+		let _ = window.unminimize();
+		let _ = window.show();
+		let _ = window.set_focus();
+		return Ok(());
+	}
+	let title = state
+		.service()?
+		.conversation(&mid)
+		.map(|c| format!("{} - {APP_NAME}", c.name))
+		.unwrap_or_else(|| APP_NAME.to_string());
+	tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App("index.html".into()))
+		.title(title)
+		.inner_size(460.0, 700.0)
+		.min_inner_size(360.0, 420.0)
+		.build()
+		.map_err(|e| format!("無法開啟視窗：{e}"))?;
+	let _ = app.emit_to(MAIN, "chat-windows", chat_windows(&app));
+	Ok(())
+}
+
+/// Closes the window that asks, such as a chat window once the session is
+/// locked.
+#[tauri::command]
+fn close_window(window: tauri::Window) {
+	if window.label() != MAIN {
+		let _ = window.destroy();
+	}
+}
+
+fn close_chat_windows(app: &AppHandle) {
+	for (label, window) in app.webview_windows() {
+		if label.starts_with(CHAT_WINDOW) {
+			let _ = window.destroy();
+		}
+	}
 }
 
 #[tauri::command]
@@ -408,6 +553,7 @@ async fn send_text(
 	mid: String,
 	text: String,
 	reply_to: Option<String>,
+	mentions: Option<Vec<Mention>>,
 ) -> CmdResult<Value> {
 	let text = text.trim_end();
 	if text.trim().is_empty() {
@@ -417,8 +563,37 @@ async fn send_text(
 		return Err(format!("訊息太長（上限 {MAX_TEXT} 字）。"));
 	}
 	let service = state.service()?;
-	let entry = service.send_text(&mid, text, reply_to.as_deref()).await.map_err(|e| e.to_string())?;
+	let mentions = mentions.unwrap_or_default();
+	let entry = service
+		.send_text_with(&mid, text, reply_to.as_deref(), &mentions)
+		.await
+		.map_err(|e| e.to_string())?;
 	Ok(service.message_dto(&entry))
+}
+
+/// A group's members, for mentions.
+#[tauri::command]
+async fn members(state: State<'_, AppState>, mid: String) -> CmdResult<Vec<Member>> {
+	state.service()?.members(&mid).await.map_err(|e| e.to_string())
+}
+
+/// A group's announcements, newest first.
+#[tauri::command]
+async fn announcements(state: State<'_, AppState>, mid: String) -> CmdResult<Vec<Announcement>> {
+	state.service()?.announcements(&mid).await.map_err(|e| e.to_string())
+}
+
+/// Announces a text message in its group.
+#[tauri::command]
+async fn announce(state: State<'_, AppState>, reference: u64) -> CmdResult<()> {
+	let service = state.service()?;
+	let entry = service.entry(reference).ok_or("找不到這則訊息。")?;
+	service.announce(&entry).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn remove_announcement(state: State<'_, AppState>, mid: String, seq: i64) -> CmdResult<()> {
+	state.service()?.remove_announcement(&mid, seq).await.map_err(|e| e.to_string())
 }
 
 async fn send_path(service: &ChatService, mid: &str, path: &Path) -> CmdResult<()> {
@@ -515,22 +690,46 @@ async fn send_files(
 	Ok(paths.len())
 }
 
+/// Reacts to a message, or takes our reaction back with `UNDO`. Returns
+/// the message's reactions.
 #[tauri::command]
-async fn react(state: State<'_, AppState>, reference: u64, reaction: String) -> CmdResult<()> {
+async fn react(state: State<'_, AppState>, reference: u64, reaction: String) -> CmdResult<Value> {
 	let service = state.service()?;
 	let entry = service.entry(reference).ok_or("找不到這則訊息。")?;
-	let reaction = linejs_chat::reaction(&reaction).ok_or("不認得的回應。")?;
-	service.react(&entry, reaction).await.map_err(|e| e.to_string())
+	let kind = linejs_chat::reaction(&reaction).ok_or("不認得的回應。")?;
+	service.react(&entry, kind).await.map_err(|e| e.to_string())?;
+	// LINE echoes it as an operation too; show it now.
+	if let Some(id) = &entry.id {
+		service.record_reaction(id, service.me().0, Some(kind));
+	}
+	Ok(service.reactions_dto(&entry))
+}
+
+/// Who has read one of our own messages: names and pictures, by name.
+#[tauri::command]
+async fn readers(state: State<'_, AppState>, reference: u64) -> CmdResult<Vec<Value>> {
+	let service = state.service()?;
+	let entry = service.entry(reference).ok_or("找不到這則訊息。")?;
+	let mids = service.readers(&entry).ok_or("只能查看自己訊息的已讀名單。")?;
+	let mut readers = Vec::with_capacity(mids.len());
+	for mid in mids {
+		// Members who are not friends are looked up once, then remembered.
+		let name = service.name_of(&mid).await;
+		readers.push(json!({ "mid": mid, "name": name, "picture": service.picture_of(&mid) }));
+	}
+	readers.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+	Ok(readers)
 }
 
 #[tauri::command]
-async fn unsend(state: State<'_, AppState>, reference: u64) -> CmdResult<()> {
+async fn unsend(state: State<'_, AppState>, reference: u64) -> CmdResult<Value> {
 	let service = state.service()?;
 	let entry = service.entry(reference).ok_or("找不到這則訊息。")?;
 	if !entry.mine {
 		return Err("只能收回自己的訊息。".into());
 	}
-	service.unsend(&entry).await.map_err(|e| e.to_string())
+	service.unsend(&entry).await.map_err(|e| e.to_string())?;
+	Ok(service.message_dto(&entry))
 }
 
 #[tauri::command]
@@ -538,6 +737,10 @@ async fn mark_read(state: State<'_, AppState>, app: AppHandle, mid: String) -> C
 	let service = state.service()?;
 	service.mark_read(&mid).await.map_err(|e| e.to_string())?;
 	update_tray(&app, &service);
+	// Other windows show the chat as read too.
+	if let Some(conversation) = service.conversation(&mid) {
+		let _ = app.emit("conversation", linejs_chat::conversation_dto(&conversation));
+	}
 	Ok(())
 }
 
@@ -625,13 +828,40 @@ fn main() {
 
 			let show = MenuItem::with_id(app, "show", "顯示視窗", true, None::<&str>)?;
 			let quit = MenuItem::with_id(app, "quit", "結束", true, None::<&str>)?;
-			let menu = Menu::with_items(app, &[&show, &quit])?;
+			let mcp = mcp::Mcp::load(app.path().app_config_dir()?.join("mcp.json"));
+			let ai =
+				CheckMenuItem::with_id(app, "mcp", "允許 AI 助理存取", true, mcp.enabled(), None::<&str>)?;
+			let ai_settings = MenuItem::with_id(app, "mcp-settings", "AI 助理設定…", true, None::<&str>)?;
+			let yolo = CheckMenuItem::with_id(
+				app,
+				"yolo",
+				"YOLO 模式（全部交給 AI）",
+				true,
+				mcp.yolo(),
+				None::<&str>,
+			)?;
+			mcp.set_tray_items(ai.clone(), yolo.clone());
+			app.manage(mcp);
+			let line = PredefinedMenuItem::separator(app)?;
+			let menu = Menu::with_items(app, &[&show, &line, &ai, &yolo, &ai_settings, &line, &quit])?;
+			let start = handle.clone();
+			tauri::async_runtime::spawn(async move { mcp::apply(&start).await });
 			let mut tray = TrayIconBuilder::with_id(TRAY_ID)
 				.tooltip(APP_NAME)
 				.menu(&menu)
 				.show_menu_on_left_click(false)
 				.on_menu_event(|app, event| match event.id.as_ref() {
 					"show" => show_window(app),
+					"yolo" => {
+						tauri::async_runtime::spawn(mcp::toggle_yolo(app.clone()));
+					}
+					"mcp" => {
+						tauri::async_runtime::spawn(mcp::toggle(app.clone()));
+					}
+					"mcp-settings" => {
+						show_window(app);
+						let _ = app.emit_to(MAIN, "open-mcp-settings", ());
+					}
 					"quit" => app.exit(0),
 					_ => {}
 				})
@@ -652,6 +882,15 @@ fn main() {
 			Ok(())
 		})
 		.on_window_event(|window, event| {
+			// A chat window simply closes; the main page hears it is gone.
+			if window.label().starts_with(CHAT_WINDOW) {
+				if let WindowEvent::Destroyed = event {
+					let app = window.app_handle();
+					lock(&window.state::<AppState>().viewing).remove(window.label());
+					let _ = app.emit_to(MAIN, "chat-windows", chat_windows(app));
+				}
+				return;
+			}
 			// Closing keeps the app in the tray, so messages still notify.
 			if let WindowEvent::CloseRequested { api, .. } = event {
 				api.prevent_close();
@@ -683,15 +922,31 @@ fn main() {
 			chats,
 			open_chat,
 			set_viewing,
+			window_chat,
+			open_chat_windows,
+			open_chat_window,
+			close_window,
 			set_notifications,
 			send_text,
 			send_files,
 			send_pasted,
 			react,
+			readers,
+			members,
+			announcements,
+			announce,
+			remove_announcement,
 			unsend,
 			mark_read,
 			save_media,
 			open_url,
+			mcp::mcp_get,
+			mcp::mcp_update,
+			mcp::mcp_token,
+			mcp::mcp_regenerate_token,
+			mcp::mcp_choose_folder,
+			mcp::mcp_decide,
+			mcp::mcp_revoke_trust,
 		])
 		.run(tauri::generate_context!())
 		.expect("the app failed to start");
@@ -700,6 +955,16 @@ fn main() {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn labels_in_chinese() {
+		assert_eq!(local_label("[File: 報告.pdf]"), "[檔案] 報告.pdf");
+		assert_eq!(local_label("[Image]"), "[圖片]");
+		assert_eq!(local_label("[Sticker: 好喔]"), "[貼圖] 好喔");
+		assert_eq!(local_label("[Unsent]"), "訊息已收回");
+		assert_eq!(local_label("[whatever] t"), "[whatever] t");
+		assert_eq!(local_label("hello [Image]"), "hello [Image]");
+	}
 
 	#[test]
 	fn names_pasted_files() {
