@@ -2481,7 +2481,7 @@ dependencies = [
 [[package]]
 name = "linerust"
 version = "0.1.0"
-source = "git+https://github.com/XinBow99/linerust?branch=main#4e33691ed900b3c30631c6ecac4c204517b8a73a"
+source = "git+https://github.com/letaidowaht/LineRust?branch=main#5056835f267e6311ee0b9ae3393c52b95691c8f1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2512,7 +2512,7 @@ dependencies = [
 [[package]]
 name = "linerust-thrift"
 version = "0.1.0"
-source = "git+https://github.com/XinBow99/linerust?branch=main#4e33691ed900b3c30631c6ecac4c204517b8a73a"
+source = "git+https://github.com/letaidowaht/LineRust?branch=main#5056835f267e6311ee0b9ae3393c52b95691c8f1"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2521,7 +2521,7 @@ dependencies = [
 [[package]]
 name = "linerust-types"
 version = "0.1.0"
-source = "git+https://github.com/XinBow99/linerust?branch=main#4e33691ed900b3c30631c6ecac4c204517b8a73a"
+source = "git+https://github.com/letaidowaht/LineRust?branch=main#5056835f267e6311ee0b9ae3393c52b95691c8f1"
 dependencies = [
  "linerust-thrift",
  "serde",
