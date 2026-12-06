@@ -1,7 +1,7 @@
 //! The LINE data behind the web and desktop clients, as WingsuitEagle's
 //! `ChatService`:
 //! the chat list, display names, per-chat message logs with short `ref`
-//! numbers, sending, and the live message stream.
+//! numbers, sending, read receipts, and the live message stream.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
@@ -38,6 +38,10 @@ pub struct Conversation {
 	pub last_activity: i64,
 	#[serde(rename = "lastText", skip_serializing_if = "Option::is_none")]
 	pub last_text: Option<String>,
+	/// The chat's picture: a `picturePath` on LINE's CDN (see
+	/// [`linerust::picture_url`]).
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub picture: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +111,17 @@ pub struct Incoming {
 	pub conversation: Conversation,
 }
 
+/// What the live stream reports.
+#[derive(Debug, Clone)]
+pub enum Event {
+	Message(Box<Incoming>),
+	/// Someone read messages in this chat: the read counts of our own
+	/// messages there may have changed.
+	Read {
+		chat_mid: String,
+	},
+}
+
 #[derive(Default)]
 struct State {
 	book: HashMap<String, Conversation>,
@@ -114,6 +129,10 @@ struct State {
 	entries: BTreeMap<u64, Entry>,
 	by_id: HashMap<String, u64>,
 	logs: HashMap<String, Vec<u64>>,
+	/// Per chat: each other member's newest read message id.
+	reads: HashMap<String, HashMap<String, i64>>,
+	/// Profile and group pictures by mid.
+	pictures: HashMap<String, String>,
 	next_ref: u64,
 }
 
@@ -126,7 +145,11 @@ impl State {
 			unread: 0,
 			last_activity: 0,
 			last_text: None,
+			picture: None,
 		});
+		if conversation.picture.is_none() {
+			conversation.picture = self.pictures.get(mid).cloned();
+		}
 		if let Some(name) = name.filter(|n| !n.is_empty()) {
 			conversation.name = name;
 		}
@@ -134,6 +157,15 @@ impl State {
 			conversation.kind = kind;
 		}
 		conversation
+	}
+
+	/// Remembers a user's or chat's picture.
+	fn set_picture(&mut self, mid: &str, path: Option<String>) {
+		let Some(path) = path.filter(|p| !p.is_empty()) else { return };
+		if let Some(conversation) = self.book.get_mut(mid) {
+			conversation.picture = Some(path.clone());
+		}
+		self.pictures.insert(mid.to_string(), path);
 	}
 
 	fn touch(&mut self, mid: &str, at: i64, text: &str, unread: bool) {
@@ -349,6 +381,7 @@ pub struct ChatService {
 	client: Client,
 	me_mid: String,
 	me_name: String,
+	me_picture: Option<String>,
 	state: Mutex<State>,
 }
 
@@ -360,12 +393,18 @@ impl ChatService {
 			client,
 			me_mid: profile.mid.unwrap_or_default(),
 			me_name: profile.display_name.unwrap_or_default(),
+			me_picture: profile.picture_path.filter(|p| !p.is_empty()),
 			state: Mutex::new(State::default()),
 		}
 	}
 
 	pub fn me(&self) -> (&str, &str) {
 		(&self.me_mid, &self.me_name)
+	}
+
+	/// The account's own profile picture path.
+	pub fn me_picture(&self) -> Option<&str> {
+		self.me_picture.as_deref()
 	}
 
 	fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -384,6 +423,7 @@ impl ChatService {
 					let name = name.unwrap_or_else(|| short_mid(&friend.mid));
 					state.names.insert(friend.mid.clone(), name.clone());
 					state.upsert(&friend.mid, Some(name), Some(Kind::User));
+					state.set_picture(&friend.mid, friend.picture_path);
 				}
 			}
 			Err(e) => warnings.push(format!("Could not load friends: {e}")),
@@ -394,6 +434,7 @@ impl ChatService {
 					let Some(mid) = chat.chat_mid else { continue };
 					let name = chat.chat_name.map(|n| sanitize(&n)).filter(|n| !n.is_empty());
 					state.upsert(&mid, Some(name.unwrap_or_else(|| mid.clone())), Some(Kind::Group));
+					state.set_picture(&mid, chat.picture_path);
 				}
 			}
 			Err(e) => warnings.push(format!("Could not load groups: {e}")),
@@ -425,6 +466,7 @@ impl ChatService {
 	/// A message as the frontends see it: display data only, no LINE
 	/// handles. A reply carries the quoted message while it is still known.
 	pub fn message_dto(&self, entry: &Entry) -> Value {
+		let read_count = self.read_count(entry);
 		let mut dto = json!({
 			"ref": entry.reference,
 			"chatMid": entry.chat_mid,
@@ -437,6 +479,14 @@ impl ChatService {
 			"edited": entry.edited,
 			"media": entry.has_media(),
 		});
+		if !entry.mine
+			&& let Some(picture) = self.state().pictures.get(&entry.sender_mid)
+		{
+			dto["senderPicture"] = json!(picture);
+		}
+		if let Some(count) = read_count {
+			dto["readCount"] = json!(count);
+		}
 		if let Some(id) = &entry.id {
 			dto["id"] = json!(id);
 		}
@@ -483,6 +533,8 @@ impl ChatService {
 		}
 		let name = match self.client.talk().get_contact(mid).await {
 			Ok(contact) => {
+				self.state()
+					.set_picture(mid, contact.picture_path.clone().or(contact.picture_status.clone()));
 				let name = contact.display_name_overridden.filter(|n| !n.is_empty()).or(contact.display_name);
 				Some(sanitize(&name.unwrap_or_default()))
 					.filter(|n| !n.is_empty())
@@ -502,7 +554,10 @@ impl ChatService {
 		let name = match kind_of(mid) {
 			Kind::User => Some(self.name_of(mid).await),
 			Kind::Group => match self.client.talk().get_chats(&[mid], false, false).await {
-				Ok(res) => res.chats.unwrap_or_default().into_iter().next().and_then(|c| c.chat_name),
+				Ok(res) => res.chats.unwrap_or_default().into_iter().next().and_then(|c| {
+					self.state().set_picture(mid, c.picture_path);
+					c.chat_name
+				}),
 				Err(_) => None,
 			}
 			.map(|n| sanitize(&n))
@@ -712,22 +767,88 @@ impl ChatService {
 		Some(Incoming { entry, conversation })
 	}
 
+	/// Fetches how far each member of a chat has read, for the read counts
+	/// of our own messages there.
+	pub async fn load_reads(&self, chat_mid: &str) -> ServiceResult<()> {
+		let positions = self.client.talk().get_read_positions(chat_mid).await?;
+		for (member, message_id) in positions {
+			self.record_read(chat_mid, &member, message_id);
+		}
+		Ok(())
+	}
+
+	/// Notes that `reader` read up to `message_id` in a chat. False when it
+	/// changes nothing.
+	pub fn record_read(&self, chat_mid: &str, reader: &str, message_id: i64) -> bool {
+		if reader == self.me_mid || reader.is_empty() {
+			return false;
+		}
+		let mut state = self.state();
+		let position =
+			state.reads.entry(chat_mid.to_string()).or_default().entry(reader.to_string()).or_insert(0);
+		if *position >= message_id {
+			return false;
+		}
+		*position = message_id;
+		true
+	}
+
+	/// How many others have read one of our own messages; `None` for
+	/// someone else's, or one LINE has no id for yet.
+	pub fn read_count(&self, entry: &Entry) -> Option<u32> {
+		if !entry.mine {
+			return None;
+		}
+		let id: i64 = entry.id.as_deref()?.parse().ok()?;
+		let state = self.state();
+		let readers =
+			state.reads.get(&entry.chat_mid).map_or(0, |r| r.values().filter(|at| **at >= id).count());
+		Some(readers as u32)
+	}
+
+	/// The read counts of our own messages in a chat, by `ref`.
+	pub fn read_counts(&self, chat_mid: &str) -> Vec<(u64, u32)> {
+		let mine: Vec<Entry> = self.messages(chat_mid).into_iter().filter(|e| e.mine).collect();
+		mine.iter().filter_map(|e| Some((e.reference, self.read_count(e)?))).collect()
+	}
+
 	/// Listens for messages until the task is dropped: each new one is
 	/// handed to `on_message`, failures to `on_error`.
 	pub async fn listen(&self, on_message: impl Fn(Incoming), on_error: impl Fn(String)) {
+		let on_event = |event| {
+			if let Event::Message(incoming) = event {
+				on_message(*incoming);
+			}
+		};
+		self.listen_events(on_event, on_error).await;
+	}
+
+	/// Listens for messages and read receipts until the task is dropped.
+	pub async fn listen_events(&self, on_event: impl Fn(Event), on_error: impl Fn(String)) {
 		let mut poller = self.client.poller();
 		loop {
 			match poller.next().await {
-				Ok(op) => {
-					if !matches!(op.r#type, Some(OpType::RECEIVE_MESSAGE | OpType::SEND_MESSAGE)) {
-						continue;
+				Ok(op) => match op.r#type {
+					Some(OpType::RECEIVE_MESSAGE | OpType::SEND_MESSAGE) => {
+						if let Some(message) = op.message
+							&& let Some(incoming) = self.receive(message).await
+						{
+							on_event(Event::Message(Box::new(incoming)));
+						}
 					}
-					if let Some(message) = op.message
-						&& let Some(incoming) = self.receive(message).await
-					{
-						on_message(incoming);
+					Some(OpType::NOTIFIED_READ_MESSAGE) => {
+						let (chat, reader) = (op.param1.unwrap_or_default(), op.param2.unwrap_or_default());
+						// A 1:1 chat is filed under the other person, who is the reader.
+						let chat = if chat.starts_with(['c', 'r']) { chat } else { reader.clone() };
+						let message_id = op.param3.and_then(|id| id.parse().ok());
+						if let Some(message_id) = message_id
+							&& self.record_read(&chat, &reader, message_id)
+						{
+							on_event(Event::Read { chat_mid: chat });
+						}
 					}
-				}
+					_ => {}
+				},
 				Err(e) => {
 					on_error(format!("Receiving messages failed: {e}"));
 					tokio::time::sleep(Duration::from_secs(5)).await;
@@ -891,5 +1012,53 @@ mod tests {
 		assert_eq!(state.entries.len(), REF_LIMIT);
 		assert!(!state.by_id.contains_key("early"));
 		assert_eq!(state.messages("c1").len(), LOG_LIMIT);
+	}
+
+	#[test]
+	fn counts_readers_of_our_messages() {
+		let client = Client::builder(linerust::Device::DesktopMac)
+			.storage(linerust::MemoryStorage::default())
+			.build()
+			.unwrap();
+		let service = ChatService::new(client);
+		let entry = |id: &str, mine: bool| Entry {
+			reference: 0,
+			chat_mid: "c1".into(),
+			id: Some(id.into()),
+			at: 0,
+			sender_mid: String::new(),
+			sender: String::new(),
+			body: String::new(),
+			content_type: "NONE".into(),
+			mine,
+			edited: false,
+			sticker: None,
+			reply_to_id: None,
+			message: Message::default(),
+		};
+		let refs: Vec<u64> = {
+			let mut state = service.state();
+			[entry("100", true), entry("200", true), entry("150", false)]
+				.into_iter()
+				.map(|e| {
+					let reference = state.create(e);
+					state.append(reference);
+					reference
+				})
+				.collect()
+		};
+		assert_eq!(service.read_counts("c1"), vec![(refs[0], 0), (refs[1], 0)]);
+		assert!(service.record_read("c1", "u1", 150));
+		assert!(!service.record_read("c1", "u1", 120), "an older position changes nothing");
+		assert!(service.record_read("c1", "u2", 250));
+		assert_eq!(service.read_counts("c1"), vec![(refs[0], 2), (refs[1], 1)]);
+		assert_eq!(service.read_count(&service.entry(refs[2]).unwrap()), None, "not ours");
+		assert_eq!(service.message_dto(&service.entry(refs[1]).unwrap())["readCount"], 1);
+		service.state().set_picture("", Some("/0hpic".into()));
+		assert_eq!(service.message_dto(&service.entry(refs[2]).unwrap())["senderPicture"], "/0hpic");
+		assert!(
+			service.message_dto(&service.entry(refs[0]).unwrap()).get("senderPicture").is_none(),
+			"not for our own"
+		);
 	}
 }
