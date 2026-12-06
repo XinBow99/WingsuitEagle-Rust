@@ -1,15 +1,21 @@
 //! The LINE data behind the web and desktop clients, as WingsuitEagle's
 //! `ChatService`:
 //! the chat list, display names, per-chat message logs with short `ref`
-//! numbers, sending, read receipts, and the live message stream.
+//! numbers, sending, read receipts, reactions, mentions, announcements,
+//! and the live message stream.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use linerust::types::{ContentType, Message, MessageReactionType, OpType, Pb1_EnumC13015h6};
-use linerust::{Client, MediaKind, SendMessage, UploadMedia};
-use serde::Serialize;
+use linerust::thrift::Protocol;
+use linerust::types::{
+	ChatRoomAnnouncement, ChatRoomAnnouncementContents, ContentType, Message, MessageReactionType, OpType,
+	Pb1_EnumC13015h6, Pb1_X2, createChatRoomAnnouncement_args, getChatRoomAnnouncements_args,
+	removeChatRoomAnnouncement_args,
+};
+use linerust::{Client, MediaKind, SendMessage, TALK_PATH, UploadMedia};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// Characters of a replied-to message quoted in a reply.
@@ -18,6 +24,8 @@ const QUOTE_LIMIT: usize = 140;
 const LOG_LIMIT: usize = 500;
 /// Messages that keep a `ref`.
 const REF_LIMIT: usize = 2000;
+/// What a message that was taken back shows.
+pub const UNSENT: &str = "[Unsent]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,6 +50,9 @@ pub struct Conversation {
 	/// [`linerust::picture_url`]).
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub picture: Option<String>,
+	/// An unread message mentions us.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub mentioned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +131,43 @@ pub enum Event {
 	Read {
 		chat_mid: String,
 	},
+	/// Someone reacted to a message, or took a reaction back.
+	Reaction(Box<Entry>),
+	/// A message was taken back.
+	Unsent(Box<Entry>),
+}
+
+/// A mention in a message we send: whom, and where in the text, in UTF-16
+/// code units as LINE counts them (`end` exclusive).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Mention {
+	pub mid: String,
+	pub start: usize,
+	pub end: usize,
+}
+
+/// A chat member, for mentions.
+#[derive(Debug, Clone, Serialize)]
+pub struct Member {
+	pub mid: String,
+	pub name: String,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub picture: Option<String>,
+}
+
+/// A chat's announcement: a message pinned to the top of the chat.
+#[derive(Debug, Clone, Serialize)]
+pub struct Announcement {
+	pub seq: i64,
+	pub text: String,
+	/// The announced message, when the announcement links to one.
+	#[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+	pub message_id: Option<String>,
+	#[serde(rename = "creatorMid")]
+	pub creator_mid: String,
+	pub creator: String,
+	/// Epoch milliseconds.
+	pub at: i64,
 }
 
 #[derive(Default)]
@@ -133,6 +181,10 @@ struct State {
 	reads: HashMap<String, HashMap<String, i64>>,
 	/// Profile and group pictures by mid.
 	pictures: HashMap<String, String>,
+	/// Per message id: each user's reaction.
+	reactions: HashMap<String, BTreeMap<String, MessageReactionType>>,
+	/// Ids of messages taken back.
+	unsent: HashSet<String>,
 	next_ref: u64,
 }
 
@@ -146,6 +198,7 @@ impl State {
 			last_activity: 0,
 			last_text: None,
 			picture: None,
+			mentioned: false,
 		});
 		if conversation.picture.is_none() {
 			conversation.picture = self.pictures.get(mid).cloned();
@@ -183,6 +236,7 @@ impl State {
 		self.next_ref += 1;
 		let reference = self.next_ref;
 		entry.reference = reference;
+		self.note_reactions(&entry);
 		if let Some(id) = &entry.id {
 			self.by_id.insert(id.clone(), reference);
 		}
@@ -214,6 +268,31 @@ impl State {
 	fn messages(&self, chat: &str) -> Vec<Entry> {
 		let refs = self.logs.get(chat).map(Vec::as_slice).unwrap_or_default();
 		refs.iter().filter_map(|r| self.entries.get(r).cloned()).collect()
+	}
+
+	fn entry_by_id(&self, id: &str) -> Option<Entry> {
+		self.by_id.get(id).and_then(|r| self.entries.get(r)).cloned()
+	}
+
+	/// Takes a message's reactions as LINE last sent them.
+	fn note_reactions(&mut self, entry: &Entry) {
+		let Some(id) = &entry.id else { return };
+		let reactions: BTreeMap<String, MessageReactionType> = entry
+			.message
+			.reactions
+			.iter()
+			.flatten()
+			.filter_map(|r| {
+				let kind = r.reaction_type.as_ref()?.predefined_reaction_type?;
+				Some((r.from_user_mid.clone().filter(|m| !m.is_empty())?, kind))
+			})
+			.filter(|(_, kind)| reaction_name(*kind).is_some())
+			.collect();
+		if reactions.is_empty() {
+			self.reactions.remove(id);
+		} else {
+			self.reactions.insert(id.clone(), reactions);
+		}
 	}
 }
 
@@ -365,8 +444,80 @@ pub fn media_kind_name(kind: MediaKind) -> &'static str {
 
 pub const REACTIONS: [&str; 6] = ["NICE", "LOVE", "FUN", "AMAZING", "SAD", "OMG"];
 
+/// The mentions in a message's text, in order: each mentioned stretch of
+/// text (such as `@Bob`), and whom: a mid, or `None` for everyone. LINE
+/// gives the stretches in UTF-16 code units, in the `MENTION` metadata.
+pub fn mentions_of(message: &Message) -> Vec<(String, Option<String>)> {
+	let Some(text) = message.text.as_deref() else { return Vec::new() };
+	let Some(raw) = message.content_metadata.as_ref().and_then(|m| m.get("MENTION")) else {
+		return Vec::new();
+	};
+	let Ok(parsed) = serde_json::from_str::<Value>(raw) else { return Vec::new() };
+	let units: Vec<u16> = text.encode_utf16().collect();
+	let mut found: Vec<(usize, String, Option<String>)> = Vec::new();
+	for mention in parsed["MENTIONEES"].as_array().into_iter().flatten() {
+		let offset = |key: &str| {
+			let value = &mention[key];
+			value.as_str().and_then(|s| s.parse().ok()).or_else(|| value.as_u64().map(|n| n as usize))
+		};
+		let (Some(start), Some(end)) = (offset("S"), offset("E")) else { continue };
+		if start >= end || end > units.len() {
+			continue;
+		}
+		let mid = mention["M"].as_str().filter(|m| !m.is_empty()).map(str::to_string);
+		if mid.is_none() && mention.get("A").is_none() {
+			continue;
+		}
+		found.push((start, sanitize(&String::from_utf16_lossy(&units[start..end])), mid));
+	}
+	found.sort_by_key(|(start, ..)| *start);
+	found.into_iter().map(|(_, text, mid)| (text, mid)).collect()
+}
+
+/// The `MENTION` metadata for mentions in `text`; `None` if there are none
+/// or one does not fit the text.
+pub fn mention_metadata(text: &str, mentions: &[Mention]) -> Option<String> {
+	let len = text.encode_utf16().count();
+	if mentions.is_empty() || mentions.iter().any(|m| m.start >= m.end || m.end > len || m.mid.is_empty()) {
+		return None;
+	}
+	let mentionees: Vec<Value> = mentions
+		.iter()
+		.map(|m| json!({ "S": m.start.to_string(), "E": m.end.to_string(), "M": m.mid }))
+		.collect();
+	Some(json!({ "MENTIONEES": mentionees }).to_string())
+}
+
+/// The reaction a reaction operation sets, from its JSON `param2`
+/// (`{"chatMid": …, "curr": {"predefinedReactionType": 3}}`); `None` when
+/// it takes the reaction back.
+pub fn reaction_in(param: &str) -> Option<MessageReactionType> {
+	let parsed: Value = serde_json::from_str(param).ok()?;
+	let value = parsed["curr"]["predefinedReactionType"].as_i64()?;
+	let kind = MessageReactionType::from_i32(i32::try_from(value).ok()?);
+	reaction_name(kind).map(|_| kind)
+}
+
+/// The message id in an announcement's `line://nv/chatMsg?…&messageId=…`
+/// link.
+fn linked_message_id(link: &str) -> Option<String> {
+	let query = link.split_once('?')?.1;
+	query
+		.split('&')
+		.find_map(|pair| pair.strip_prefix("messageId="))
+		.filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+		.map(str::to_string)
+}
+
+/// The name of one of the six reactions; `None` for anything else.
+pub fn reaction_name(kind: MessageReactionType) -> Option<&'static str> {
+	kind.name().filter(|name| REACTIONS.contains(name))
+}
+
+/// A reaction by name; `UNDO` takes ours back.
 pub fn reaction(name: &str) -> Option<MessageReactionType> {
 	Some(match name {
+		"UNDO" => MessageReactionType::UNDO,
 		"NICE" => MessageReactionType::NICE,
 		"LOVE" => MessageReactionType::LOVE,
 		"FUN" => MessageReactionType::FUN,
@@ -465,20 +616,52 @@ impl ChatService {
 
 	/// A message as the frontends see it: display data only, no LINE
 	/// handles. A reply carries the quoted message while it is still known.
+	/// A message taken back keeps its place but shows only [`UNSENT`], with
+	/// `unsent` set.
 	pub fn message_dto(&self, entry: &Entry) -> Value {
 		let read_count = self.read_count(entry);
+		let unsent = self.is_unsent(entry);
 		let mut dto = json!({
 			"ref": entry.reference,
 			"chatMid": entry.chat_mid,
 			"at": entry.at,
 			"senderMid": entry.sender_mid,
 			"sender": entry.sender,
-			"body": entry.body,
+			"body": if unsent { UNSENT } else { &entry.body },
 			"contentType": entry.content_type,
 			"mine": entry.mine,
 			"edited": entry.edited,
-			"media": entry.has_media(),
+			"media": entry.has_media() && !unsent,
 		});
+		if unsent {
+			dto["unsent"] = json!(true);
+		} else {
+			if entry.content_type == "FILE" {
+				let meta = |key: &str| {
+					entry.message.content_metadata.as_ref().and_then(|m| m.get(key)).filter(|v| !v.is_empty())
+				};
+				if let Some(name) = meta("FILE_NAME") {
+					dto["fileName"] = json!(sanitize(name));
+				}
+				if let Some(size) = meta("FILE_SIZE").and_then(|s| s.parse::<u64>().ok()) {
+					dto["fileSize"] = json!(size);
+				}
+			}
+			let reactions = self.reactions_dto(entry);
+			if reactions.as_array().is_some_and(|r| !r.is_empty()) {
+				dto["reactions"] = reactions;
+			}
+			let mentions: Vec<Value> = mentions_of(&entry.message)
+				.into_iter()
+				.map(|(text, mid)| {
+					let me = mid.as_deref().is_none_or(|m| m == self.me_mid);
+					json!({ "text": text, "mid": mid, "me": me })
+				})
+				.collect();
+			if !mentions.is_empty() {
+				dto["mentions"] = json!(mentions);
+			}
+		}
 		if !entry.mine
 			&& let Some(picture) = self.state().pictures.get(&entry.sender_mid)
 		{
@@ -490,13 +673,16 @@ impl ChatService {
 		if let Some(id) = &entry.id {
 			dto["id"] = json!(id);
 		}
-		if let Some(sticker) = &entry.sticker {
+		if let Some(sticker) = entry.sticker.as_ref().filter(|_| !unsent) {
 			dto["sticker"] = json!({ "id": sticker.id, "animated": sticker.animated });
 		}
-		if let Some(id) = &entry.reply_to_id {
+		if let Some(id) = entry.reply_to_id.as_ref().filter(|_| !unsent) {
 			let mut reply = json!({ "id": id });
 			if let Some(original) = self.entry_by_id(id) {
-				let body = if original.body.chars().count() > QUOTE_LIMIT {
+				let body = if self.is_unsent(&original) {
+					reply["unsent"] = json!(true);
+					UNSENT.to_string()
+				} else if original.body.chars().count() > QUOTE_LIMIT {
 					format!("{}…", original.body.chars().take(QUOTE_LIMIT).collect::<String>())
 				} else {
 					original.body
@@ -511,9 +697,91 @@ impl ChatService {
 		dto
 	}
 
-	pub fn entry_by_id(&self, id: &str) -> Option<Entry> {
+	/// Whether a message was taken back.
+	pub fn is_unsent(&self, entry: &Entry) -> bool {
+		entry.id.as_ref().is_some_and(|id| self.state().unsent.contains(id))
+	}
+
+	/// A message's reactions, in [`REACTIONS`] order: each kind with how
+	/// many chose it, whether we did, and the names of the others who did.
+	pub fn reactions_dto(&self, entry: &Entry) -> Value {
 		let state = self.state();
-		state.by_id.get(id).and_then(|r| state.entries.get(r)).cloned()
+		let Some(reactions) = entry.id.as_ref().and_then(|id| state.reactions.get(id)) else {
+			return json!([]);
+		};
+		let list: Vec<Value> = REACTIONS
+			.iter()
+			.filter_map(|name| {
+				let who: Vec<&String> = reactions
+					.iter()
+					.filter(|(_, kind)| reaction_name(**kind) == Some(name))
+					.map(|(m, _)| m)
+					.collect();
+				if who.is_empty() {
+					return None;
+				}
+				let names: Vec<String> = who
+					.iter()
+					.filter(|m| ***m != self.me_mid)
+					.map(|m| state.names.get(*m).cloned().unwrap_or_else(|| short_mid(m)))
+					.collect();
+				let mine = who.iter().any(|m| **m == self.me_mid);
+				Some(json!({ "type": name, "count": who.len(), "mine": mine, "names": names }))
+			})
+			.collect();
+		json!(list)
+	}
+
+	/// Notes that `user` reacted to a message, or took it back (`None`).
+	/// Returns the message, if it is known.
+	pub fn record_reaction(
+		&self,
+		message_id: &str,
+		user: &str,
+		kind: Option<MessageReactionType>,
+	) -> Option<Entry> {
+		let mut state = self.state();
+		match kind.filter(|k| reaction_name(*k).is_some()) {
+			Some(kind) => {
+				state.reactions.entry(message_id.to_string()).or_default().insert(user.to_string(), kind);
+			}
+			None => {
+				if let Some(reactions) = state.reactions.get_mut(message_id) {
+					reactions.remove(user);
+					if reactions.is_empty() {
+						state.reactions.remove(message_id);
+					}
+				}
+			}
+		}
+		state.entry_by_id(message_id)
+	}
+
+	/// Notes that a message was taken back. Returns it, if it is known; a
+	/// chat whose newest message it was shows [`UNSENT`] in the list.
+	pub fn record_unsent(&self, message_id: &str) -> Option<Entry> {
+		let mut state = self.state();
+		state.unsent.insert(message_id.to_string());
+		state.reactions.remove(message_id);
+		let entry = state.entry_by_id(message_id)?;
+		let newest = state.logs.get(&entry.chat_mid).and_then(|log| log.last()) == Some(&entry.reference);
+		if newest && let Some(conversation) = state.book.get_mut(&entry.chat_mid) {
+			conversation.last_text = Some(UNSENT.into());
+		}
+		Some(entry)
+	}
+
+	/// Whether a message from someone else mentions us, by name or as
+	/// everyone.
+	pub fn mentions_me(&self, entry: &Entry) -> bool {
+		!entry.mine
+			&& mentions_of(&entry.message)
+				.iter()
+				.any(|(_, mid)| mid.as_deref().is_none_or(|m| m == self.me_mid))
+	}
+
+	pub fn entry_by_id(&self, id: &str) -> Option<Entry> {
+		self.state().entry_by_id(id)
 	}
 
 	/// Messages seen in a chat, oldest first.
@@ -577,6 +845,25 @@ impl ChatService {
 	async fn entry_for(&self, mut message: Message, chat_mid: &str, body: Option<String>) -> Entry {
 		let decrypted = self.client.e2ee().decrypt_message(&mut message).await;
 		let content_type = message.content_type.unwrap_or(ContentType::NONE).to_string();
+		// An E2EE file keeps its name in the encrypted payload, not in the
+		// metadata; without it the file shows as a bare `[File]`.
+		let has_name = message
+			.content_metadata
+			.as_ref()
+			.is_some_and(|m| m.get("FILE_NAME").is_some_and(|n| !n.is_empty()));
+		if content_type == "FILE" && !has_name && message.chunks.as_ref().is_some_and(|c| !c.is_empty()) {
+			match self.client.e2ee().decrypt_payload(&message).await {
+				Ok(payload) => {
+					if let Some(name) = payload["fileName"].as_str().filter(|n| !n.is_empty()) {
+						message
+							.content_metadata
+							.get_or_insert_default()
+							.insert("FILE_NAME".into(), name.to_string());
+					}
+				}
+				Err(e) => eprintln!("file name of {:?}: {e}", message.id),
+			}
+		}
 		let from = message.from.clone().unwrap_or_default();
 		let mine = from == self.me_mid;
 		let metadata = message.content_metadata.as_ref();
@@ -621,6 +908,9 @@ impl ChatService {
 		let mut refs = Vec::new();
 		for entry in fetched.into_iter().skip(skip) {
 			let existing = entry.id.as_ref().and_then(|id| state.by_id.get(id)).copied();
+			if existing.is_some() {
+				state.note_reactions(&entry);
+			}
 			refs.push(existing.unwrap_or_else(|| state.create(entry)));
 		}
 		let newest = refs.last().and_then(|r| state.entries.get(r)).map(|e| (e.at, e.body.clone()));
@@ -649,15 +939,42 @@ impl ChatService {
 		text: &str,
 		reply_to: Option<&str>,
 	) -> ServiceResult<Entry> {
+		self.send_text_with(chat_mid, text, reply_to, &[]).await
+	}
+
+	/// Sends a text message that may mention chat members. Mentions that do
+	/// not fit the text are refused.
+	pub async fn send_text_with(
+		&self,
+		chat_mid: &str,
+		text: &str,
+		reply_to: Option<&str>,
+		mentions: &[Mention],
+	) -> ServiceResult<Entry> {
+		let mention = match mentions {
+			[] => None,
+			_ => Some(
+				mention_metadata(text, mentions)
+					.ok_or_else(|| ServiceError::new(400, "A mention does not fit the text."))?,
+			),
+		};
 		self.conversation_for(chat_mid).await;
 		let mut msg = SendMessage::text(chat_mid, text);
 		if let Some(id) = reply_to {
 			msg = msg.reply_to(id);
 		}
+		if let Some(mention) = &mention {
+			msg.content_metadata.insert("MENTION".into(), mention.clone());
+		}
 		let sent = self.client.talk().send_message(msg).await?;
 		let mut entry = self.entry_for(sent, chat_mid, Some(sanitize(text))).await;
 		if let Some(existing) = entry.id.as_deref().and_then(|id| self.entry_by_id(id)) {
 			return Ok(existing);
+		}
+		// The echo of an encrypted message may lack the text and metadata.
+		entry.message.text.get_or_insert_with(|| text.to_string());
+		if let Some(mention) = mention {
+			entry.message.content_metadata.get_or_insert_default().entry("MENTION".into()).or_insert(mention);
 		}
 		entry.mine = true;
 		entry.sender = "You".into();
@@ -704,10 +1021,7 @@ impl ChatService {
 		let id =
 			entry.id.as_deref().ok_or_else(|| ServiceError::new(400, "This message cannot be unsent."))?;
 		self.client.talk().unsend_message(id).await?;
-		let mut state = self.state();
-		if let Some(log) = state.logs.get_mut(&entry.chat_mid) {
-			log.retain(|r| *r != entry.reference);
-		}
+		self.record_unsent(id);
 		Ok(())
 	}
 
@@ -717,6 +1031,7 @@ impl ChatService {
 			let mut state = self.state();
 			if let Some(c) = state.book.get_mut(chat_mid) {
 				c.unread = 0;
+				c.mentioned = false;
 			}
 			// A read receipt for one of our own messages is ILLEGAL_ARGUMENT.
 			state.messages(chat_mid).into_iter().rev().find(|e| !e.mine && e.id.is_some())
@@ -725,6 +1040,119 @@ impl ChatService {
 			self.client.talk().send_chat_checked(chat_mid, &id).await?;
 		}
 		Ok(())
+	}
+
+	/// A group's members other than us, by name, for mentions. Names not
+	/// known yet are fetched in batches and remembered.
+	pub async fn members(&self, chat_mid: &str) -> ServiceResult<Vec<Member>> {
+		if kind_of(chat_mid) != Kind::Group {
+			return Err(ServiceError::new(400, "Only groups have members to mention."));
+		}
+		let res = self.client.talk().get_chats(&[chat_mid], true, false).await?;
+		let mids: Vec<String> = res
+			.chats
+			.unwrap_or_default()
+			.into_iter()
+			.next()
+			.and_then(|c| c.extra?.group_extra?.member_mids)
+			.map(|m| m.into_keys().filter(|mid| *mid != self.me_mid).collect())
+			.unwrap_or_default();
+		let unknown: Vec<&str> = {
+			let state = self.state();
+			mids.iter().filter(|m| !state.names.contains_key(*m)).map(String::as_str).collect()
+		};
+		for batch in unknown.chunks(100) {
+			// Names are a nicety: members still show by mid without them.
+			let Ok(res) = self.client.talk().get_contacts_v2(batch).await else { continue };
+			let mut state = self.state();
+			for (mid, contact) in res.contacts.unwrap_or_default() {
+				let Some(contact) = contact.contact else { continue };
+				let name = contact.display_name_overridden.filter(|n| !n.is_empty()).or(contact.display_name);
+				if let Some(name) = name.map(|n| sanitize(&n)).filter(|n| !n.is_empty()) {
+					state.names.insert(mid.clone(), name);
+				}
+				state.set_picture(&mid, contact.picture_path);
+			}
+		}
+		let state = self.state();
+		let mut members: Vec<Member> = mids
+			.into_iter()
+			.map(|mid| Member {
+				name: state.names.get(&mid).cloned().unwrap_or_else(|| short_mid(&mid)),
+				picture: state.pictures.get(&mid).cloned(),
+				mid,
+			})
+			.collect();
+		members.sort_by(|a, b| {
+			a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.mid.cmp(&b.mid))
+		});
+		Ok(members)
+	}
+
+	/// A group's announcements, newest first.
+	pub async fn announcements(&self, chat_mid: &str) -> ServiceResult<Vec<Announcement>> {
+		let args = getChatRoomAnnouncements_args { chat_room_mid: Some(chat_mid.to_string()) };
+		let fetched: Vec<ChatRoomAnnouncement> =
+			match self.client.call(TALK_PATH, Protocol::Compact, "getChatRoomAnnouncements", &args).await {
+				Ok(list) => list,
+				// No announcements can come back as no answer at all.
+				Err(linerust::Error::EmptyResponse(_)) => Vec::new(),
+				Err(e) => return Err(e.into()),
+			};
+		let mut announcements = Vec::with_capacity(fetched.len());
+		for announcement in fetched {
+			let Some(seq) = announcement.announcement_seq else { continue };
+			let contents = announcement.contents.unwrap_or_default();
+			let creator_mid = announcement.creator_mid.unwrap_or_default();
+			announcements.push(Announcement {
+				seq,
+				text: sanitize(&contents.text.unwrap_or_default()),
+				message_id: contents.link.as_deref().and_then(linked_message_id),
+				creator: self.name_of(&creator_mid).await,
+				creator_mid,
+				at: announcement.created_time.unwrap_or_default(),
+			});
+		}
+		announcements.sort_by_key(|a| std::cmp::Reverse((a.at, a.seq)));
+		Ok(announcements)
+	}
+
+	/// Announces a text message in its group: it is pinned to the top of
+	/// the chat for everyone.
+	pub async fn announce(&self, entry: &Entry) -> ServiceResult<()> {
+		if kind_of(&entry.chat_mid) != Kind::Group {
+			return Err(ServiceError::new(400, "Only messages in groups can be announced."));
+		}
+		if entry.content_type != "NONE" || self.is_unsent(entry) {
+			return Err(ServiceError::new(400, "Only text messages can be announced."));
+		}
+		let id =
+			entry.id.as_deref().ok_or_else(|| ServiceError::new(400, "This message cannot be announced."))?;
+		let text = entry.message.text.clone().unwrap_or_else(|| entry.body.clone());
+		// What linejs sends: the text, and a link back to the message.
+		let args = createChatRoomAnnouncement_args {
+			req_seq: Some(self.client.next_reqseq("talk").await?),
+			chat_room_mid: Some(entry.chat_mid.clone()),
+			r#type: Some(Pb1_X2::MESSAGE),
+			contents: Some(ChatRoomAnnouncementContents {
+				text: Some(text),
+				link: Some(format!("line://nv/chatMsg?chatId={}&messageId={id}", entry.chat_mid)),
+				..Default::default()
+			}),
+		};
+		let _: ChatRoomAnnouncement =
+			self.client.call(TALK_PATH, Protocol::Compact, "createChatRoomAnnouncement", &args).await?;
+		Ok(())
+	}
+
+	/// Takes an announcement down.
+	pub async fn remove_announcement(&self, chat_mid: &str, seq: i64) -> ServiceResult<()> {
+		let args = removeChatRoomAnnouncement_args {
+			req_seq: Some(self.client.next_reqseq("talk").await?),
+			chat_room_mid: Some(chat_mid.to_string()),
+			announcement_seq: Some(seq),
+		};
+		Ok(self.client.call_void(TALK_PATH, Protocol::Compact, "removeChatRoomAnnouncement", &args).await?)
 	}
 
 	/// A media message's content, with its media type.
@@ -754,6 +1182,7 @@ impl ChatService {
 		let chat = self.chat_of(&message);
 		let conversation = self.conversation_for(&chat).await;
 		let entry = self.entry_for(message, &chat, None).await;
+		let mentioned = self.mentions_me(&entry);
 		let mut state = self.state();
 		// It may have arrived while this one was being decrypted.
 		if entry.id.as_ref().is_some_and(|id| state.by_id.contains_key(id)) {
@@ -763,6 +1192,9 @@ impl ChatService {
 		state.append(reference);
 		let entry = state.entries[&reference].clone();
 		state.touch(&chat, entry.at, &entry.body, !entry.mine);
+		if mentioned && let Some(conversation) = state.book.get_mut(&chat) {
+			conversation.mentioned = true;
+		}
 		let conversation = state.book.get(&chat).cloned().unwrap_or(conversation);
 		Some(Incoming { entry, conversation })
 	}
@@ -796,14 +1228,29 @@ impl ChatService {
 	/// How many others have read one of our own messages; `None` for
 	/// someone else's, or one LINE has no id for yet.
 	pub fn read_count(&self, entry: &Entry) -> Option<u32> {
+		self.readers(entry).map(|readers| readers.len() as u32)
+	}
+
+	/// Who has read one of our own messages, by mid, sorted; `None` for
+	/// someone else's, or one LINE has no id for yet.
+	pub fn readers(&self, entry: &Entry) -> Option<Vec<String>> {
 		if !entry.mine {
 			return None;
 		}
 		let id: i64 = entry.id.as_deref()?.parse().ok()?;
 		let state = self.state();
-		let readers =
-			state.reads.get(&entry.chat_mid).map_or(0, |r| r.values().filter(|at| **at >= id).count());
-		Some(readers as u32)
+		let mut readers: Vec<String> = state
+			.reads
+			.get(&entry.chat_mid)
+			.map(|r| r.iter().filter(|(_, at)| **at >= id).map(|(mid, _)| mid.clone()).collect())
+			.unwrap_or_default();
+		readers.sort();
+		Some(readers)
+	}
+
+	/// A user's or chat's profile picture path, if known.
+	pub fn picture_of(&self, mid: &str) -> Option<String> {
+		self.state().pictures.get(mid).cloned()
 	}
 
 	/// The read counts of our own messages in a chat, by `ref`.
@@ -845,6 +1292,26 @@ impl ChatService {
 							&& self.record_read(&chat, &reader, message_id)
 						{
 							on_event(Event::Read { chat_mid: chat });
+						}
+					}
+					// `param1` the message id, `param2` JSON with the new
+					// reaction as `curr`, `param3` who (ours: no `param3`).
+					Some(kind @ (OpType::NOTIFIED_SEND_REACTION | OpType::SEND_REACTION)) => {
+						let user = match kind {
+							OpType::SEND_REACTION => Some(self.me_mid.clone()),
+							_ => op.param3.filter(|m| !m.is_empty()),
+						};
+						if let (Some(id), Some(user)) = (op.param1, user) {
+							let reaction = reaction_in(op.param2.as_deref().unwrap_or_default());
+							if let Some(entry) = self.record_reaction(&id, &user, reaction) {
+								on_event(Event::Reaction(Box::new(entry)));
+							}
+						}
+					}
+					// `param1` the chat, `param2` the message id.
+					Some(OpType::NOTIFIED_DESTROY_MESSAGE | OpType::DESTROY_MESSAGE) => {
+						if let Some(entry) = op.param2.and_then(|id| self.record_unsent(&id)) {
+							on_event(Event::Unsent(Box::new(entry)));
 						}
 					}
 					_ => {}
@@ -1052,6 +1519,9 @@ mod tests {
 		assert!(!service.record_read("c1", "u1", 120), "an older position changes nothing");
 		assert!(service.record_read("c1", "u2", 250));
 		assert_eq!(service.read_counts("c1"), vec![(refs[0], 2), (refs[1], 1)]);
+		assert_eq!(service.readers(&service.entry(refs[0]).unwrap()), Some(vec!["u1".into(), "u2".into()]));
+		assert_eq!(service.readers(&service.entry(refs[1]).unwrap()), Some(vec!["u2".into()]));
+		assert_eq!(service.readers(&service.entry(refs[2]).unwrap()), None, "not ours");
 		assert_eq!(service.read_count(&service.entry(refs[2]).unwrap()), None, "not ours");
 		assert_eq!(service.message_dto(&service.entry(refs[1]).unwrap())["readCount"], 1);
 		service.state().set_picture("", Some("/0hpic".into()));
@@ -1060,5 +1530,125 @@ mod tests {
 			service.message_dto(&service.entry(refs[0]).unwrap()).get("senderPicture").is_none(),
 			"not for our own"
 		);
+	}
+
+	fn test_service() -> ChatService {
+		let client = Client::builder(linerust::Device::DesktopMac)
+			.storage(linerust::MemoryStorage::default())
+			.build()
+			.unwrap();
+		ChatService::new(client)
+	}
+
+	/// Adds a message to chat `c1`; its id is `id`.
+	fn add(service: &ChatService, id: &str, mine: bool, message: Message) -> u64 {
+		let entry = Entry {
+			reference: 0,
+			chat_mid: "c1".into(),
+			id: Some(id.into()),
+			at: id.parse().unwrap_or(0),
+			sender_mid: if mine { String::new() } else { "u9".into() },
+			sender: String::new(),
+			body: message.text.clone().unwrap_or_default(),
+			content_type: "NONE".into(),
+			mine,
+			edited: false,
+			sticker: None,
+			reply_to_id: None,
+			message,
+		};
+		let mut state = service.state();
+		let reference = state.create(entry);
+		state.append(reference);
+		reference
+	}
+
+	#[test]
+	fn reads_reaction_operations() {
+		assert_eq!(
+			reaction_in(r#"{"chatMid":"c1","curr":{"predefinedReactionType":3}}"#),
+			Some(MessageReactionType::LOVE)
+		);
+		assert_eq!(reaction_in(r#"{"chatMid":"c1","curr":{"predefinedReactionType":1}}"#), None, "UNDO");
+		assert_eq!(reaction_in(r#"{"chatMid":"c1"}"#), None, "no current reaction");
+		assert_eq!(reaction_in("not json"), None);
+	}
+
+	#[test]
+	fn finds_announced_messages() {
+		assert_eq!(linked_message_id("line://nv/chatMsg?chatId=c1&messageId=123"), Some("123".into()));
+		assert_eq!(linked_message_id("line://nv/chatMsg?chatId=c1"), None);
+		assert_eq!(linked_message_id("https://example.com/?messageId=../x"), None);
+	}
+
+	#[test]
+	fn mentions_count_utf16() {
+		// "😀" is two UTF-16 units: "@Bob" starts at 3.
+		let text = "😀 @Bob hi";
+		let mentions = [Mention { mid: "u1".into(), start: 3, end: 7 }];
+		let metadata = mention_metadata(text, &mentions).unwrap();
+		let message = Message {
+			text: Some(text.into()),
+			content_metadata: Some([("MENTION".to_string(), metadata)].into()),
+			..Default::default()
+		};
+		assert_eq!(mentions_of(&message), vec![("@Bob".to_string(), Some("u1".to_string()))]);
+		assert_eq!(mention_metadata(text, &[Mention { mid: "u1".into(), start: 3, end: 99 }]), None);
+		let everyone = Message {
+			text: Some("@All".into()),
+			content_metadata: Some(
+				[("MENTION".to_string(), r#"{"MENTIONEES":[{"S":"0","E":"4","A":"1"}]}"#.to_string())].into(),
+			),
+			..Default::default()
+		};
+		assert_eq!(mentions_of(&everyone), vec![("@All".to_string(), None)]);
+	}
+
+	#[test]
+	fn tracks_reactions_and_unsends() {
+		let service = test_service();
+		let reacted = Message {
+			reactions: Some(vec![linerust::types::Reaction {
+				from_user_mid: Some("u2".into()),
+				reaction_type: Some(linerust::types::ReactionType {
+					predefined_reaction_type: Some(MessageReactionType::NICE),
+				}),
+				..Default::default()
+			}]),
+			..Default::default()
+		};
+		let first = add(&service, "100", false, reacted);
+		let second = add(&service, "200", false, Message { text: Some("bye".into()), ..Default::default() });
+		let dto = |r: u64| service.message_dto(&service.entry(r).unwrap());
+		assert_eq!(
+			dto(first)["reactions"],
+			json!([{ "type": "NICE", "count": 1, "mine": false, "names": ["u2"] }])
+		);
+
+		// Ours ("" in tests) and a second NICE; then u2 takes theirs back.
+		assert!(service.record_reaction("100", "", Some(MessageReactionType::LOVE)).is_some());
+		assert!(service.record_reaction("100", "u3", Some(MessageReactionType::NICE)).is_some());
+		service.record_reaction("100", "u2", None);
+		assert_eq!(
+			dto(first)["reactions"],
+			json!([
+				{ "type": "NICE", "count": 1, "mine": false, "names": ["u3"] },
+				{ "type": "LOVE", "count": 1, "mine": true, "names": [] }
+			])
+		);
+		assert!(service.record_reaction("999", "u2", Some(MessageReactionType::NICE)).is_none(), "unknown");
+
+		service.state().upsert("c1", None, None).last_text = Some("bye".into());
+		assert!(service.record_unsent("200").is_some());
+		let unsent = dto(second);
+		assert_eq!((unsent["unsent"].clone(), unsent["body"].clone()), (json!(true), json!(UNSENT)));
+		assert_eq!(
+			service.conversation("c1").unwrap().last_text.as_deref(),
+			Some(UNSENT),
+			"it was the newest"
+		);
+		service.record_unsent("100");
+		assert!(dto(first).get("reactions").is_none(), "an unsent message has none");
+		assert_eq!(service.conversation("c1").unwrap().last_text.as_deref(), Some(UNSENT));
 	}
 }
